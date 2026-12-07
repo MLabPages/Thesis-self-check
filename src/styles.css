@@ -1044,3 +1044,182 @@ footer {
   font-size: 12px;
   font-weight: 700;
 }
+
+.export-docx-button {
+  padding: 8px 15px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  border-radius: 6px;
+  color: white;
+  background: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(123,17,27,.16);
+}
+.export-docx-button:hover:not(:disabled) { background: var(--accent-dark); }
+.export-docx-button:disabled { opacity: .55; cursor: not-allowed; }
+.export-feedback {
+  margin-top: 10px;
+  padding: 10px 14px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.export-feedback.is-success {
+  border: 1px solid #b7d7c2;
+  background: #eef8f1;
+  color: #1f6f43;
+}
+.export-feedback.is-error {
+  border: 1px solid #f0c2c6;
+  background: #fff0f1;
+  color: #86101a;
+}
+
+.view-mode-switch {
+  margin-left: auto;
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  background: white;
+}
+.view-mode-switch button {
+  padding: 5px 11px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.view-mode-switch button + button { border-left: 1px solid var(--soft-line); }
+.view-mode-switch button.is-active {
+  background: var(--navy);
+  color: white;
+}
+
+.batch-replace-banner {
+  margin-bottom: 12px;
+  padding: 11px 14px;
+  border: 1px solid #cfd9e7;
+  border-radius: 8px;
+  background: #f3f6fa;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.batch-replace-banner strong { display: block; font-size: 12px; color: var(--navy); }
+.batch-replace-banner p { margin: 3px 0 0; font-size: 11px; color: var(--muted); }
+.batch-replace-banner button {
+  padding: 6px 11px;
+  border: 1px solid var(--navy);
+  border-radius: 6px;
+  background: white;
+  color: var(--navy);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.batch-replace-banner button:hover { background: #e8eef7; }
+
+.compact-row {
+  margin-bottom: 6px;
+  border: 1px solid var(--line);
+  border-left: 4px solid #c8902f;
+  border-radius: 7px;
+  background: rgba(255,255,255,.82);
+  overflow: hidden;
+}
+.compact-row.severity-important { border-left-color: var(--accent); }
+.compact-row.severity-info { border-left-color: #315e99; }
+.compact-row.is-resolved { opacity: .55; }
+.compact-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 10px;
+}
+.compact-row-toggle {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+.compact-row-toggle:hover { background: var(--soft); }
+.compact-severity {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #f7f5f1;
+  color: var(--navy);
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.compact-row.severity-important .compact-severity {
+  background: #f6eded;
+  color: var(--accent);
+}
+.compact-category {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.compact-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.compact-location {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.compact-row-detail {
+  padding: 0 10px 10px;
+  border-top: 1px solid var(--soft-line);
+}
+.compact-row-detail .finding-card {
+  margin: 8px 0 0;
+  border-left-width: 1px;
+}
+
+.finding-group.is-resolved { opacity: .55; }
+.finding-group-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 12px;
+}
+.finding-group-bar .finding-group-header { flex: 1; min-width: 0; }
+.group-resolve-button { flex-shrink: 0; }
+
+@media (max-width: 700px) {
+  .batch-replace-banner { flex-direction: column; align-items: stretch; }
+  .compact-category, .compact-location { display: none; }
+  .finding-group-bar { flex-wrap: wrap; padding-bottom: 8px; }
+}
+@media print {
+  .export-docx-button, .view-mode-switch, .batch-replace-banner, .group-resolve-button { display: none; }
+}

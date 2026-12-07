@@ -8,6 +8,7 @@ import { runLocalChecks } from "./src/lib/localChecks.js";
 import { findSensitiveText, maskSensitiveText, prepareAiPayload } from "./src/lib/privacy.js";
 import { buildReviewPrompt } from "./src/lib/reviewPrompt.js";
 import { parseGuidelinesText } from "./src/lib/guidelinesParser.js";
+import { getExportableFindings, resolveTargetParagraphId } from "./src/lib/docxCommentExporter.js";
 
 function makeDocument(texts, overrides = {}) {
   const paragraphs = texts.map((text, index) => ({
@@ -485,5 +486,23 @@ assert.equal(guideFindings.some((f) => f.groupKey === "guideline::page-numbers")
 assert.equal(guideFindings.some((f) => f.groupKey === "guideline::abstract"), true, "要領の要旨漏れを検出する");
 assert.equal(guideFindings.some((f) => f.groupKey === "guideline::manual-items"), true, "要領の手動確認項目を提示する");
 assert.equal(guideFindings.some((f) => f.groupKey === "format::min-characters"), false, "要領照合と重複する文字数指摘を出さない");
+
+// 8. コメント付きWord出力の対象選別・段落ID解決
+const exportTargets = getExportableFindings(
+  [
+    { id: "f1", severity: "important", title: "問題1" },
+    { id: "f2", severity: "info", title: "確認済み", groupKey: "guideline::passed-summary" },
+    { id: "f3", severity: "info", title: "照合済み", bibliography: { status: "source_verified" } },
+    { id: "f4", severity: "warning", title: "手動確認済み" },
+  ],
+  new Set(["f4"]),
+);
+assert.deepEqual(exportTargets.map((f) => f.id), ["f1"], "未確認かつ問題のある指摘だけをWordコメント出力対象にする");
+assert.equal(resolveTargetParagraphId({ location: "第1章 ＞ 本文 12段落" }, {}), "p12", "locationから本文段落IDを解決する");
+assert.equal(
+  resolveTargetParagraphId({ location: "参考文献 2" }, { references: [{ paragraphId: "p20" }, { paragraphId: "p21" }] }),
+  "p21",
+  "locationから参考文献の段落IDを解決する",
+);
 
 console.log("Rule verification passed");

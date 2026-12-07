@@ -8,6 +8,7 @@ import {
   Check,
   ClipboardText,
   Clock,
+  DownloadSimple,
   FileDoc,
   FileMagnifyingGlass,
   Funnel,
@@ -34,6 +35,7 @@ import { analyzeSections } from "./lib/structureAnalysis";
 import { buildReviewPrompt } from "./lib/reviewPrompt";
 import { readGuidelineFile } from "./lib/guidelineFileReader";
 import { parseGuidelinesText } from "./lib/guidelinesParser";
+import { exportCommentedDocx, getExportableFindings } from "./lib/docxCommentExporter";
 
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
@@ -431,20 +433,83 @@ function FindingCard({ finding, isResolved, onToggleResolved }) {
   );
 }
 
-function ResultsScreen({ documentData, findings, checkedIds, guidelines, bibliography, stageText, onStop, onBack }) {
+const BATCH_REPLACE_KEYS = new Set([
+  "writing::variant-spelling",
+  "writing::punctuation-comma-mix",
+  "writing::punctuation-period-mix",
+  "writing::punctuation-style",
+  "writing::ascii-comma",
+]);
+
+function CompactFindingRow({ finding, isResolved, onToggleResolved }) {
+  const [expanded, setExpanded] = useState(false);
+  const severityLabel =
+    finding.bibliography?.status === "source_verified"
+      ? "照合済み"
+      : { important: "優先確認", warning: "修正候補", info: "補足情報" }[finding.severity] ?? "補足情報";
+
+  return (
+    <div className={`compact-row severity-${finding.severity} ${isResolved ? "is-resolved" : ""}`}>
+      <div className="compact-row-main">
+        <button
+          type="button"
+          className="compact-row-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((current) => !current)}
+        >
+          {expanded ? <CaretDown size={15} /> : <CaretRight size={15} />}
+          <span className="compact-severity">{severityLabel}</span>
+          <span className="compact-category">{finding.category}</span>
+          <strong className="compact-title">{finding.title}</strong>
+          <span className="compact-location">{finding.location}</span>
+        </button>
+        <button
+          type="button"
+          className={`resolve-button ${isResolved ? "is-done" : ""}`}
+          onClick={() => onToggleResolved(finding.id)}
+          aria-pressed={isResolved}
+        >
+          <Check size={13} weight="bold" />
+          {isResolved ? "済" : "確認"}
+        </button>
+      </div>
+      {expanded && (
+        <div className="compact-row-detail">
+          <FindingCard
+            finding={finding}
+            isResolved={isResolved}
+            onToggleResolved={onToggleResolved}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ResultsScreen({ file, documentData, findings, checkedIds, guidelines, bibliography, stageText, onStop, onBack }) {
   const [filter, setFilter] = useState("すべて");
   const [sectionFilter, setSectionFilter] = useState(null);
   const [onlyImportant, setOnlyImportant] = useState(false);
   const [onlyUnresolved, setOnlyUnresolved] = useState(false);
-  const [groupSimilar, setGroupSimilar] = useState(false);
+  const [viewMode, setViewMode] = useState("compact");
+  const [groupSimilar, setGroupSimilar] = useState(true);
   const [openGroups, setOpenGroups] = useState({});
   const [resolvedIds, setResolvedIds] = useState(() => new Set());
+  const [exportState, setExportState] = useState({ busy: false, message: "", error: "" });
 
   const pending = bibliography.status === "running" || Boolean(stageText);
   const incomplete = ["cancelled", "failed"].includes(bibliography.status);
   const severityOrder = { important: 0, warning: 1, info: 2 };
   const categories = ["すべて", ...new Set(findings.map((finding) => finding.category))];
   const sectionSummaries = useMemo(() => analyzeSections(documentData), [documentData]);
+  const exportableCount = useMemo(
+    () => getExportableFindings(findings, resolvedIds).length,
+    [findings, resolvedIds],
+  );
+  const batchReplaceFindings = useMemo(
+    () => findings.filter((f) => BATCH_REPLACE_KEYS.has(f.groupKey) && !resolvedIds.has(f.id)),
+    [findings, resolvedIds],
+  );
 
   const visible = findings
     .filter(
@@ -481,6 +546,49 @@ function ResultsScreen({ documentData, findings, checkedIds, guidelines, bibliog
     });
   }
 
+  function resolveMany(ids, markDone = true) {
+    setResolvedIds((current) => {
+      const next = new Set(current);
+      for (const id of ids) {
+        if (markDone) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  async function handleExportDocx() {
+    if (!file) return;
+    setExportState({ busy: true, message: "", error: "" });
+    try {
+      const { blob, fileName, findingCount } = await exportCommentedDocx(
+        file,
+        documentData,
+        findings,
+        resolvedIds,
+      );
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setExportState({
+        busy: false,
+        message: `${findingCount}件の未確認指摘をコメントに付けたWord（${fileName}）を保存しました。`,
+        error: "",
+      });
+    } catch (err) {
+      setExportState({
+        busy: false,
+        message: "",
+        error: err.message || "コメント付きWordの作成に失敗しました。",
+      });
+    }
+  }
+
   return (
     <div className="app-shell">
       <SiteHeader />
@@ -491,6 +599,20 @@ function ResultsScreen({ documentData, findings, checkedIds, guidelines, bibliog
             設定に戻る
           </button>
           <div className="results-toolbar-actions">
+            {file && (
+              <button
+                className="export-docx-button"
+                type="button"
+                disabled={exportState.busy || exportableCount === 0}
+                title="未確認の指摘をWordの吹き出しコメントとして本文の該当箇所に挿入した .docx をブラウザ内で生成します（外部送信なし）"
+                onClick={handleExportDocx}
+              >
+                <DownloadSimple size={17} weight="bold" />
+                {exportState.busy
+                  ? "Wordを作成中…"
+                  : `コメント付きWordを保存（${exportableCount}件）`}
+              </button>
+            )}
             <CopyButton
               className="print-button"
               label="詳細レビュー用テキストをコピー"
@@ -506,6 +628,7 @@ function ResultsScreen({ documentData, findings, checkedIds, guidelines, bibliog
                 setOnlyImportant(false);
                 setOnlyUnresolved(false);
                 setGroupSimilar(false);
+                setViewMode("cards");
                 window.setTimeout(() => window.print(), 100);
               }}
             >
@@ -514,6 +637,19 @@ function ResultsScreen({ documentData, findings, checkedIds, guidelines, bibliog
             </button>
           </div>
         </div>
+
+        {exportState.message && (
+          <div className="export-feedback is-success" role="status">
+            <Check size={16} weight="bold" />
+            {exportState.message}
+          </div>
+        )}
+        {exportState.error && (
+          <div className="export-feedback is-error" role="alert">
+            <Warning size={16} weight="fill" />
+            {exportState.error}
+          </div>
+        )}
 
         <div className="results-heading">
           <div>
@@ -641,7 +777,41 @@ function ResultsScreen({ documentData, findings, checkedIds, guidelines, bibliog
               <ListChecks size={23} />
               <h3>{sectionFilter ? `${filter}（${sectionFilter}）` : filter}</h3>
               <span>{visible.length}件</span>
+              <div className="view-mode-switch" role="group" aria-label="表示形式の切り替え">
+                <button
+                  type="button"
+                  className={viewMode === "compact" ? "is-active" : ""}
+                  onClick={() => setViewMode("compact")}
+                >
+                  一覧表
+                </button>
+                <button
+                  type="button"
+                  className={viewMode === "cards" ? "is-active" : ""}
+                  onClick={() => setViewMode("cards")}
+                >
+                  カード
+                </button>
+              </div>
             </div>
+
+            {batchReplaceFindings.length > 0 && (
+              <div className="batch-replace-banner">
+                <div>
+                  <strong>Wordの置換（Ctrl+H）で一括修正できる項目が {batchReplaceFindings.length}件あります</strong>
+                  <p>
+                    {[...new Set(batchReplaceFindings.map((f) => f.title))].slice(0, 4).join(" ／ ")}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => resolveMany(batchReplaceFindings.map((f) => f.id), true)}
+                >
+                  まとめて確認済みにする
+                </button>
+              </div>
+            )}
+
             {visible.length === 0 ? (
               <div className="empty-findings">
                 <Check size={28} weight="bold" />
@@ -652,7 +822,14 @@ function ResultsScreen({ documentData, findings, checkedIds, guidelines, bibliog
               groupedVisible.map((group) => {
                 if (group.items.length === 1) {
                   const finding = group.items[0];
-                  return (
+                  return viewMode === "compact" ? (
+                    <CompactFindingRow
+                      key={finding.id}
+                      finding={finding}
+                      isResolved={resolvedIds.has(finding.id)}
+                      onToggleResolved={toggleResolved}
+                    />
+                  ) : (
                     <FindingCard
                       key={finding.id}
                       finding={finding}
@@ -663,45 +840,79 @@ function ResultsScreen({ documentData, findings, checkedIds, guidelines, bibliog
                 }
                 const first = group.items[0];
                 const isOpen = Boolean(openGroups[group.key]);
+                const allGroupResolved = group.items.every((item) => resolvedIds.has(item.id));
                 return (
-                  <div className={`finding-group severity-${first.severity}`} key={group.key}>
-                    <button
-                      type="button"
-                      className="finding-group-header"
-                      aria-expanded={isOpen}
-                      onClick={() =>
-                        setOpenGroups((current) => ({ ...current, [group.key]: !isOpen }))
-                      }
-                    >
-                      {isOpen ? <CaretDown size={18} /> : <CaretRight size={18} />}
-                      <span className="finding-group-category">{first.category}</span>
-                      <strong>{first.title}</strong>
-                      <span className="finding-group-count">{group.items.length}件</span>
-                    </button>
+                  <div className={`finding-group severity-${first.severity} ${allGroupResolved ? "is-resolved" : ""}`} key={group.key}>
+                    <div className="finding-group-bar">
+                      <button
+                        type="button"
+                        className="finding-group-header"
+                        aria-expanded={isOpen}
+                        onClick={() =>
+                          setOpenGroups((current) => ({ ...current, [group.key]: !isOpen }))
+                        }
+                      >
+                        {isOpen ? <CaretDown size={18} /> : <CaretRight size={18} />}
+                        <span className="finding-group-category">{first.category}</span>
+                        <strong>{first.title}</strong>
+                        <span className="finding-group-count">{group.items.length}件</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`resolve-button group-resolve-button ${allGroupResolved ? "is-done" : ""}`}
+                        onClick={() =>
+                          resolveMany(
+                            group.items.map((item) => item.id),
+                            !allGroupResolved,
+                          )
+                        }
+                      >
+                        <Check size={13} weight="bold" />
+                        {allGroupResolved ? "一括解除" : "まとめて確認済み"}
+                      </button>
+                    </div>
                     {isOpen && (
                       <div className="finding-group-items">
-                        {group.items.map((finding) => (
-                          <FindingCard
-                            key={finding.id}
-                            finding={finding}
-                            isResolved={resolvedIds.has(finding.id)}
-                            onToggleResolved={toggleResolved}
-                          />
-                        ))}
+                        {group.items.map((finding) =>
+                          viewMode === "compact" ? (
+                            <CompactFindingRow
+                              key={finding.id}
+                              finding={finding}
+                              isResolved={resolvedIds.has(finding.id)}
+                              onToggleResolved={toggleResolved}
+                            />
+                          ) : (
+                            <FindingCard
+                              key={finding.id}
+                              finding={finding}
+                              isResolved={resolvedIds.has(finding.id)}
+                              onToggleResolved={toggleResolved}
+                            />
+                          ),
+                        )}
                       </div>
                     )}
                   </div>
                 );
               })
             ) : (
-              visible.map((finding) => (
-                <FindingCard
-                  key={finding.id}
-                  finding={finding}
-                  isResolved={resolvedIds.has(finding.id)}
-                  onToggleResolved={toggleResolved}
-                />
-              ))
+              visible.map((finding) =>
+                viewMode === "compact" ? (
+                  <CompactFindingRow
+                    key={finding.id}
+                    finding={finding}
+                    isResolved={resolvedIds.has(finding.id)}
+                    onToggleResolved={toggleResolved}
+                  />
+                ) : (
+                  <FindingCard
+                    key={finding.id}
+                    finding={finding}
+                    isResolved={resolvedIds.has(finding.id)}
+                    onToggleResolved={toggleResolved}
+                  />
+                ),
+              )
             )}
           </section>
         </div>
@@ -965,6 +1176,7 @@ export function App() {
   if (status === "complete") {
     return (
       <ResultsScreen
+        file={file}
         documentData={documentData}
         findings={findings}
         checkedIds={checkedIds}
