@@ -33,10 +33,13 @@ function paragraphLocation(paragraph, sectionMap) {
   return heading ? `${heading} ＞ ${base}` : base;
 }
 
+const sentenceSegmenter = typeof Intl !== "undefined" && Intl.Segmenter
+  ? new Intl.Segmenter("ja", { granularity: "sentence" })
+  : null;
+
 function splitSentences(text) {
-  if (typeof Intl !== "undefined" && Intl.Segmenter) {
-    const segmenter = new Intl.Segmenter("ja", { granularity: "sentence" });
-    return [...segmenter.segment(text)]
+  if (sentenceSegmenter) {
+    return [...sentenceSegmenter.segment(text)]
       .map(({ segment }) => segment.trim())
       .filter(Boolean);
   }
@@ -225,44 +228,72 @@ function checkVariantSpelling(fullText) {
   return findings.slice(0, 5);
 }
 
+function checkRepeatedSentences(document, sectionMap) {
+  const firstOccurrences = new Map();
+  const findings = [];
+  for (const paragraph of document.paragraphs) {
+    if (paragraph.isHeading || isCaptionParagraph(paragraph)) continue;
+    for (const sentence of splitSentences(paragraph.text)) {
+      if (!/[。！？.!?]$/.test(sentence)) continue;
+      const key = sentence.normalize("NFKC").replace(/\s+/g, "");
+      if (key.length < 20) continue;
+      const first = firstOccurrences.get(key);
+      if (!first) {
+        firstOccurrences.set(key, { paragraph, reported: false });
+        continue;
+      }
+      if (first.reported) continue;
+      first.reported = true;
+      const firstLocation = paragraphLocation(first.paragraph, sectionMap);
+      findings.push(result({
+        category: "誤字脱字・文章表現",
+        severity: "info",
+        location: paragraphLocation(paragraph, sectionMap),
+        title: "同じ文が繰り返されています",
+        original: sentence,
+        suggestion: first.paragraph === paragraph
+          ? "同じ段落内に同じ文があります。意図した繰り返しか確認してください。"
+          : firstLocation + "にも同じ文があります。両方に記載する必要があるか確認してください。",
+        reason: "空白と全角・半角の違いをならし、20文字以上の文を比較しています。",
+      }));
+    }
+  }
+  return findings;
+}
+
+const EXPLICIT_AUTHOR_OPINION = /(?:^|[、，])\s*(?:私|自分|筆者|著者)は[^。！？!?]{0,20}(?:思う|思います|感じる)(?:[。！？!?]|$)$/;
+const SENTENCE_FINAL_OPINION = /と思(?:う|います)[。！？!?]?$/;
+const OTHER_PERSON_SUBJECT = /(?:回答者|参加者|対象者|協力者|消費者|利用者|購入者|顧客|ファン|学生|被験者|ユーザー?|人々?)(?:たち)?(?:は|が|も)/;
+
+function checkAuthorOpinion(paragraph, sectionMap) {
+  for (const sentence of splitSentences(paragraph.text)) {
+    const prose = withoutQuotes(sentence).trim();
+    const explicit = EXPLICIT_AUTHOR_OPINION.test(prose);
+    if (!explicit && (!SENTENCE_FINAL_OPINION.test(prose) || OTHER_PERSON_SUBJECT.test(prose))) {
+      continue;
+    }
+    return result({
+      category: "誤字脱字・文章表現",
+      location: paragraphLocation(paragraph, sectionMap),
+      title: explicit ? "主観的な表現" : "「思う」の使用",
+      original: sentence,
+      suggestion: "筆者の判断を述べている場合は、判断の根拠となる資料や分析結果を示してください。",
+      reason: "文末が筆者自身の判断として読める箇所を確認しています。",
+    });
+  }
+  return null;
+}
+
 function checkWriting(document, sectionMap) {
   const findings = [];
   const fullText = document.paragraphs.map((paragraph) => paragraph.text).join("\n");
   let asciiCommaFindings = 0;
   let duplicateFindings = 0;
   let fullwidthFindings = 0;
-  const rules = [
-    {
-      regex: /(私は|自分は|筆者は).{0,20}(思う|感じる)/,
-      title: "主観的な表現",
-      suggestion: "根拠から導かれる客観的な表現へ変更してください。",
-      reason: "論文では個人的な感想ではなく、資料や分析結果に基づいて記述します。",
-    },
-    {
-      regex: /と思う|と思います/,
-      title: "「思う」の使用",
-      suggestion: "「考えられる」「示唆される」など、根拠に応じた表現を検討してください。",
-      reason: "「思う」は感想として読まれやすい表現です。",
-    },
-  ];
-
   for (const paragraph of document.paragraphs) {
     if (!paragraph.text || paragraph.isHeading) continue;
-    const proseWithoutQuotes = withoutQuotes(paragraph.text);
-    for (const rule of rules) {
-      if (rule.regex.test(proseWithoutQuotes)) {
-        findings.push(
-          result({
-            category: "誤字脱字・文章表現",
-            location: paragraphLocation(paragraph, sectionMap),
-            title: rule.title,
-            original: paragraph.text,
-            suggestion: rule.suggestion,
-            reason: rule.reason,
-          }),
-        );
-      }
-    }
+    const opinion = checkAuthorOpinion(paragraph, sectionMap);
+    if (opinion) findings.push(opinion);
     const duplicateMatch = paragraph.text.match(/([のにをがへで])\1(?![ぁ-ん])|、、|。。/);
     if (duplicateFindings < 5 && duplicateMatch) {
       duplicateFindings += 1;
@@ -339,7 +370,7 @@ function checkWriting(document, sectionMap) {
   }
   findings.push(...checkStyleMixture(document, sectionMap));
   findings.push(...checkVariantSpelling(fullText));
-  return findings;
+  return [...findings, ...checkRepeatedSentences(document, sectionMap)];
 }
 
 function checkFormat(document) {
@@ -600,8 +631,48 @@ function checkFigures(document) {
   return findings;
 }
 
-function checkCitations(document) {
+const DEFINITION_CUE = /と(?:定義|位置づけ|位置付け)(?:する|した|している|され(?:る|た|ている))|とは[^。]{1,120}(?:を(?:指す|意味する)|のことである)\s*。?$|とは[、,][^。]{1,120}である\s*。?$/;
+const EXTERNAL_DISCUSSION_CUE = /によると|によれば|(?:先行研究|既存研究|従来の研究|既往研究)[^。]{0,100}(?:指摘|主張|報告|論じ|議論|示され|明らかに)|(?:と|が)(?:指摘|報告|主張)され(?:てい)?る|と(?:述べ|論じ)ている/;
+const OWN_DEFINITION_CUE = /本(?:研究|稿|論文|調査)では|^筆者は/;
+const CITATION_CUE = /[(\[][^()[\]]{0,100}(?:\b(?:1[5-9]|20)\d{2}[a-z]?\b|\bn\s*\.\s*d\s*\.|年不詳|出版年不明)[^()[\]]{0,100}[)\]]|\[\d+(?:\s*[,–-]\s*\d+)*\]|\((?:注|脚注)\s*\d+\)|https?:\/\/|(?:出典|引用元|出所)\s*:/i;
+const STANDALONE_CITATION = /^(?:\([^()]+\)|\[[^[\]]+\]|(?:出典|引用元|出所)\s*:.*|https?:\/\/\S+)[。.]?$/i;
+
+function checkMissingSources(document, sectionMap) {
   const findings = [];
+  for (const [index, paragraph] of document.paragraphs.entries()) {
+    if (paragraph.isHeading || isCaptionParagraph(paragraph)) continue;
+    const sentences = splitSentences(paragraph.text);
+    let offset = 0;
+    for (const [sentenceIndex, sentence] of sentences.entries()) {
+      const start = paragraph.text.indexOf(sentence, offset);
+      offset = start + sentence.length;
+      const prose = withoutQuotes(sentence.normalize("NFKC"));
+      const externalDiscussion = EXTERNAL_DISCUSSION_CUE.test(prose);
+      const definition = DEFINITION_CUE.test(prose) && !OWN_DEFINITION_CUE.test(prose);
+      if (!externalDiscussion && !definition) continue;
+
+      const next = (sentences[sentenceIndex + 1] ?? document.paragraphs[index + 1]?.text ?? "")
+        .trim().normalize("NFKC");
+      const hasNote = paragraph.noteOffsets?.some((position) => position > start && position <= offset);
+      if (hasNote || CITATION_CUE.test(prose) ||
+          (STANDALONE_CITATION.test(next) && CITATION_CUE.test(next))) continue;
+
+      findings.push(result({
+        category: "引用・参考文献",
+        severity: "info",
+        location: paragraphLocation(paragraph, sectionMap),
+        title: definition ? "用語の定義の出典を確認" : "先行研究・議論の出典を確認",
+        original: sentence,
+        suggestion: "既存の定義や議論を紹介している場合は、読者が参照先を特定できるよう出典を示してください。",
+        reason: "この文と直後の出典表記を確認しています。前の文などですでに出典を示している場合は、どの記述に対応するか確認してください。",
+      }));
+    }
+  }
+  return findings;
+}
+
+function checkCitations(document, sectionMap) {
+  const findings = checkMissingSources(document, sectionMap);
   if (document.references.length === 0) {
     findings.push(
       result({

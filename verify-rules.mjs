@@ -203,6 +203,54 @@ assert.equal(
   "直接引用内の「思う」を指摘しない",
 );
 
+const opinions = makeDocument([
+  "選手の努力や人柄を知ることで応援したいと思うか、クラブの理念や活動に共感することで応援したいと思うかを確認する。",
+  "消費者がその商品を買いたいと思う可能性がある。",
+  "消費者はそのチームを応援したいと思う。",
+  "この説明が結果に当てはまると思う。",
+  "筆者はこの結果が重要だと感じる。",
+]);
+assert.deepEqual(
+  runLocalChecks(opinions, ["writing"]).filter(({ title }) =>
+    title === "「思う」の使用" || title === "主観的な表現",
+  ).map(({ location }) => location),
+  ["本文 4段落", "本文 5段落"],
+);
+
+const repeated = "回答者の基本属性と各質問に対する回答の分布を確認した。";
+const repeatedDocument = makeDocument([
+  repeated + repeated,
+  "SNS上での情報接触と観戦意向の関連をアンケートで確認した。",
+  "SNS上での情報接触と観戦意向の関連をアンケートで確認した。",
+  repeated,
+]);
+const repeatedFindings = runLocalChecks(repeatedDocument, ["writing"])
+  .filter(({ title }) => title === "同じ文が繰り返されています");
+assert.equal(repeatedFindings.length, 2);
+assert.match(repeatedFindings[0].suggestion, /同じ段落内/);
+assert.match(repeatedFindings[1].suggestion, /本文 2段落/);
+
+const withNote = "ブランドへの愛着は対象との心理的な結びつきと定義される。";
+const sourceDocument = makeDocument([
+  "ブランド経験とは、ブランドとの接点から生じる反応のことである。",
+  "先行研究ではクラブへの愛着と観戦頻度に関連があると指摘されている。",
+  "知覚品質は製品の全体的な優秀さに関する評価と定義される（田中，2020）。",
+  "関与は対象に対する主観的な重要性と定義される［2］。",
+  "そこで本研究では月に1回以上の観戦を継続的な観戦と定義する。",
+  "佐藤によれば、その概念には二つの側面がある。",
+  "出典：佐藤（2021）",
+  withNote + "先行研究では別の関連も指摘されている。",
+  "前年とは全く異なる状況である。",
+]);
+sourceDocument.paragraphs[7].noteOffsets = [withNote.length - 1];
+const sourceFindings = runLocalChecks(sourceDocument, ["citations"])
+  .filter(({ title }) => title.endsWith("の出典を確認"));
+assert.deepEqual(sourceFindings.map(({ title, location }) => [title, location]), [
+  ["用語の定義の出典を確認", "本文 1段落"],
+  ["先行研究・議論の出典を確認", "本文 2段落"],
+  ["先行研究・議論の出典を確認", "本文 8段落"],
+]);
+
 const widthDocument = makeDocument(["ブランド経験を４つに分け、4つ目を説明した。"]);
 const widthFinding = runLocalChecks(widthDocument, ["writing"]).find((finding) =>
   finding.title.startsWith("全角英数字を確認"),

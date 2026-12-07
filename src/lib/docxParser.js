@@ -23,14 +23,24 @@ function attr(node, name) {
   return node?.getAttributeNS(WORD_NS, name) ?? node?.getAttribute(`w:${name}`) ?? "";
 }
 
-function nodeText(node) {
-  const chunks = [];
+function nodeText(node, noteOffsets) {
+  let text = "";
   for (const child of node.getElementsByTagNameNS(WORD_NS, "*")) {
-    if (child.localName === "t") chunks.push(child.textContent ?? "");
-    if (child.localName === "tab") chunks.push("\t");
-    if (child.localName === "br" || child.localName === "cr") chunks.push("\n");
+    if (child.localName === "t") text += child.textContent ?? "";
+    if (child.localName === "tab") text += "\t";
+    if (child.localName === "br" || child.localName === "cr") text += "\n";
+    if (child.localName === "footnoteReference" || child.localName === "endnoteReference") {
+      noteOffsets?.push(text.length);
+    }
   }
-  return chunks.join("").trim();
+  const trimmed = text.trim();
+  if (noteOffsets?.length) {
+    const leadingSpace = text.length - text.trimStart().length;
+    for (let index = 0; index < noteOffsets.length; index += 1) {
+      noteOffsets[index] = Math.min(trimmed.length, noteOffsets[index] - leadingSpace);
+    }
+  }
+  return trimmed;
 }
 
 function buildStyleMap(stylesXml) {
@@ -52,6 +62,8 @@ export function isDocumentTitleStyle(styleId, styleName) {
 }
 
 function paragraphInfo(node, index, styleMap) {
+  const noteOffsets = [];
+  const text = nodeText(node, noteOffsets);
   const styleId = attr(first(first(node, "pPr"), "pStyle"), "val");
   const styleName = styleMap.get(styleId) || styleId || "";
   const outlineValue = attr(first(first(node, "pPr"), "outlineLvl"), "val");
@@ -70,7 +82,8 @@ function paragraphInfo(node, index, styleMap) {
   return {
     id: `p${index + 1}`,
     index: index + 1,
-    text: nodeText(node),
+    text,
+    noteOffsets,
     styleId,
     styleName,
     isHeading,
@@ -123,6 +136,7 @@ const REFERENCE_END_HEADING =
   /^\s*(?:第\s*[0-9０-９一二三四五六七八九十]{1,3}\s*[章節]|[0-9０-９]{1,2}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅰⅱⅲⅳⅴⅵⅶⅷⅸⅹ]+)?\s*[．.，,、:：]?\s*(?:付録|補遺|謝辞|あとがき|索引|用語集|appendix|acknowledg(?:e)?ments?)\s*$/i;
 const NAMED_APPENDIX_HEADING =
   /^\s*(?:付録|補遺|appendix)\s*[A-ZＡ-Ｚ0-9０-９一二三四五六七八九十]?\s*(?:[.．:：\-－]\s*)?(?:\S.{0,48})?$/i;
+const REFERENCE_SECTION_LABEL = /^本文\s*(?:[①-⑳㉑-㉟㊱-㊿]|[0-9０-９]+|[Ⅰ-Ⅻⅰ-ⅻ])\s*[:：]?$/;
 
 export function isReferenceEndParagraph(paragraph) {
   const text = paragraph.text.trim();
@@ -149,7 +163,7 @@ function splitReferences(paragraphs) {
   return {
     bodyParagraphs: [...paragraphs.slice(0, start), ...paragraphsAfterReferences],
     references: referenceParagraphs
-      .filter((paragraph) => paragraph.text)
+      .filter(({ text }) => text && !REFERENCE_SECTION_LABEL.test(text))
       .map((paragraph, index) => ({
         id: `ref${index + 1}`,
         paragraphId: paragraph.id,
