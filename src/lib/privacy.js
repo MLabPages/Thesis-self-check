@@ -1,3 +1,5 @@
+import { analyzeSections } from "./structureAnalysis.js";
+
 const PATTERNS = [
   { type: "メールアドレス", regex: /[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g },
   // 市外局番は区切りあり、区切りなしは携帯電話番号に限定して数値データとの誤一致を抑える
@@ -68,10 +70,22 @@ export function maskSensitiveText(text) {
 
 export function prepareAiPayload(document, selectedChecks) {
   const includeReferences = selectedChecks.includes("citations");
+  const sectionSummaries = analyzeSections(document);
   return {
     checks: selectedChecks,
+    structureSummary: {
+      totalCharacters: document.stats?.characters ?? 0,
+      sectionCount: sectionSummaries.length,
+      sections: sectionSummaries.map((section) => ({
+        heading: maskSensitiveText(section.heading),
+        role: section.role,
+        characters: section.characters,
+        ratioPercent: Math.round(section.ratio * 100),
+        hasCitation: section.hasCitation,
+      })),
+    },
     sections: document.sections.map((section) => ({
-      heading: section.heading,
+      heading: maskSensitiveText(section.heading),
       paragraphs: section.paragraphs.map((paragraph) => ({
         id: paragraph.id,
         text: maskSensitiveText(paragraph.text),

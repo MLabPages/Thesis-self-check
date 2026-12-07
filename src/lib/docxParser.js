@@ -61,6 +61,38 @@ export function isDocumentTitleStyle(styleId, styleName) {
   );
 }
 
+function paragraphFormatting(node) {
+  const fonts = new Set();
+  const fontSizes = new Set();
+  for (const run of descendants(node, "r")) {
+    const runText = descendants(run, "t")
+      .map((item) => item.textContent ?? "")
+      .join("")
+      .trim();
+    if (!runText) continue;
+    const rPr = first(run, "rPr");
+    if (!rPr) continue;
+    const rFonts = first(rPr, "rFonts");
+    if (rFonts) {
+      const font =
+        attr(rFonts, "eastAsia") ||
+        attr(rFonts, "ascii") ||
+        attr(rFonts, "hAnsi");
+      if (font) fonts.add(font.trim());
+    }
+    const sz = first(rPr, "sz");
+    const szVal = attr(sz, "val");
+    if (szVal) {
+      const pt = Number(szVal) / 2;
+      if (Number.isFinite(pt) && pt > 0) fontSizes.add(pt);
+    }
+  }
+  return {
+    fonts: [...fonts],
+    fontSizes: [...fontSizes],
+  };
+}
+
 function paragraphInfo(node, index, styleMap) {
   const noteOffsets = [];
   const text = nodeText(node, noteOffsets);
@@ -78,6 +110,7 @@ function paragraphInfo(node, index, styleMap) {
         outlineLevel >= 0 &&
         outlineLevel <= 8));
   const levelMatch = `${styleId} ${styleName}`.match(/(?:heading|見出し)\s*([1-9])/i);
+  const { fonts, fontSizes } = paragraphFormatting(node);
 
   return {
     id: `p${index + 1}`,
@@ -94,6 +127,8 @@ function paragraphInfo(node, index, styleMap) {
           ? 1
           : outlineLevel + 1
         : null,
+    fonts,
+    fontSizes,
   };
 }
 
@@ -126,6 +161,118 @@ function extractFootnotes(xmlText) {
       text: nodeText(node),
     }))
     .filter((item) => item.text);
+}
+
+function extractComments(xmlText) {
+  if (!xmlText) return [];
+  const xml = parseXml(xmlText);
+  return descendants(xml, "comment")
+    .map((node, index) => ({
+      id: attr(node, "id") || String(index + 1),
+      author: attr(node, "author") || "",
+      text: nodeText(node),
+    }))
+    .filter((item) => item.text);
+}
+
+function extractTrackedChanges(body) {
+  const insertions = descendants(body, "ins");
+  const deletions = descendants(body, "del");
+  const samples = [];
+  for (const node of insertions.slice(0, 3)) {
+    const text = nodeText(node);
+    if (text) samples.push(`挿入：「${text.slice(0, 40)}」`);
+  }
+  for (const node of deletions.slice(0, 3)) {
+    const text = descendants(node, "delText")
+      .map((item) => item.textContent ?? "")
+      .join("")
+      .trim();
+    if (text) samples.push(`削除：「${text.slice(0, 40)}」`);
+  }
+  return {
+    insertions: insertions.length,
+    deletions: deletions.length,
+    count: insertions.length + deletions.length,
+    samples: samples.slice(0, 5),
+  };
+}
+
+function hasFieldInstruction(node, pattern) {
+  for (const instr of descendants(node, "instrText")) {
+    if (pattern.test(instr.textContent ?? "")) return true;
+  }
+  for (const fld of descendants(node, "fldSimple")) {
+    if (pattern.test(attr(fld, "instr"))) return true;
+  }
+  return false;
+}
+
+async function detectPageNumbers(zip) {
+  const headerFooterFiles = Object.keys(zip.files).filter((name) =>
+    /^word\/(?:header|footer)\d*\.xml$/i.test(name),
+  );
+  if (headerFooterFiles.length === 0) return false;
+  const xmlList = await Promise.all(
+    headerFooterFiles.map((name) => zip.file(name)?.async("text")),
+  );
+  for (const xmlText of xmlList) {
+    if (!xmlText) continue;
+    try {
+      const xml = parseXml(xmlText);
+      if (
+        descendants(xml, "pgNum").length > 0 ||
+        hasFieldInstruction(xml, /\bPAGE\b/i)
+      ) {
+        return true;
+      }
+    } catch {
+      // 一部のヘッダー/フッターXMLが解析できなくても処理を継続する
+    }
+  }
+  return false;
+}
+
+function twipsToMm(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return null;
+  return Math.round((number / 1440) * 25.4);
+}
+
+function extractPageSetup(body) {
+  const sections = descendants(body, "sectPr");
+  const lastSect = sections[sections.length - 1];
+  if (!lastSect) return null;
+  const pgSz = first(lastSect, "pgSz");
+  const pgMar = first(lastSect, "pgMar");
+  return {
+    widthMm: twipsToMm(attr(pgSz, "w")),
+    heightMm: twipsToMm(attr(pgSz, "h")),
+    marginsMm: pgMar
+      ? {
+          top: twipsToMm(attr(pgMar, "top")),
+          bottom: twipsToMm(attr(pgMar, "bottom")),
+          left: twipsToMm(attr(pgMar, "left")),
+          right: twipsToMm(attr(pgMar, "right")),
+        }
+      : null,
+  };
+}
+
+function summarizeBodyFormatting(bodyParagraphs) {
+  const fontCounts = {};
+  const fontSizeCounts = {};
+  for (const paragraph of bodyParagraphs) {
+    if (!paragraph.text || paragraph.isHeading) continue;
+    for (const font of paragraph.fonts ?? []) {
+      fontCounts[font] = (fontCounts[font] ?? 0) + 1;
+    }
+    for (const size of paragraph.fontSizes ?? []) {
+      const key = String(size);
+      fontSizeCounts[key] = (fontSizeCounts[key] ?? 0) + 1;
+    }
+  }
+  return { fontCounts, fontSizeCounts };
 }
 
 const REFERENCE_HEADING =
@@ -211,10 +358,12 @@ export async function parseDocx(file) {
   const documentEntry = zip.file("word/document.xml");
   if (!documentEntry) throw new Error("有効なWord文書ではありません。");
 
-  const [documentXml, stylesXml, footnotesXml] = await Promise.all([
+  const [documentXml, stylesXml, footnotesXml, commentsXml, hasPageNumbers] = await Promise.all([
     documentEntry.async("text"),
     zip.file("word/styles.xml")?.async("text"),
     zip.file("word/footnotes.xml")?.async("text"),
+    zip.file("word/comments.xml")?.async("text"),
+    detectPageNumbers(zip),
   ]);
 
   const styleMap = buildStyleMap(stylesXml);
@@ -230,6 +379,11 @@ export async function parseDocx(file) {
 
   const { bodyParagraphs, references } = splitReferences(paragraphs);
   const footnotes = extractFootnotes(footnotesXml);
+  const comments = extractComments(commentsXml);
+  const trackedChanges = extractTrackedChanges(body);
+  const hasToc = hasFieldInstruction(body, /\bTOC\b/i);
+  const pageSetup = extractPageSetup(body);
+  const { fontCounts, fontSizeCounts } = summarizeBodyFormatting(bodyParagraphs);
   const sections = createSections(bodyParagraphs);
 
   return {
@@ -240,6 +394,15 @@ export async function parseDocx(file) {
     tables,
     footnotes,
     references,
+    metadata: {
+      comments,
+      trackedChanges,
+      hasToc,
+      hasPageNumbers,
+      pageSetup,
+      fontCounts,
+      fontSizeCounts,
+    },
     stats: {
       characters: bodyParagraphs.reduce((sum, paragraph) => sum + paragraph.text.length, 0),
       paragraphs: bodyParagraphs.filter((paragraph) => paragraph.text).length,

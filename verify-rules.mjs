@@ -6,6 +6,7 @@ import bibliographyHandler from "./api/bibliography.js";
 import { isDocumentTitleStyle, isReferenceEndParagraph } from "./src/lib/docxParser.js";
 import { runLocalChecks } from "./src/lib/localChecks.js";
 import { findSensitiveText, maskSensitiveText, prepareAiPayload } from "./src/lib/privacy.js";
+import { buildReviewPrompt } from "./src/lib/reviewPrompt.js";
 
 function makeDocument(texts, overrides = {}) {
   const paragraphs = texts.map((text, index) => ({
@@ -286,5 +287,152 @@ const payloadDocument = makeDocument(["本文 user@example.com"], {
 assert.equal(prepareAiPayload(payloadDocument, ["writing"]).references.length, 0);
 assert.equal(prepareAiPayload(payloadDocument, ["citations"]).references.length, 1);
 assert.match(prepareAiPayload(payloadDocument, ["writing"]).sections[0].paragraphs[0].text, /メールアドレス/);
+
+// --- 新規追加ルール（形式的チェック・相互参照・構造/内容チェック）の検証 ---
+
+// 1. Wordコメント・変更履歴・最低文字数・見出し番号の飛び
+const formatDoc = makeDocument(["第1章 はじめに", "研究背景を述べる。", "第3章 方法", "調査を行う。"], {
+  headings: [
+    { id: "p1", index: 1, text: "第1章 はじめに", isHeading: true, headingLevel: 1 },
+    { id: "p3", index: 3, text: "第3章 方法", isHeading: true, headingLevel: 1 },
+  ],
+  metadata: {
+    comments: [{ id: "1", author: "教員", text: "ここを修正" }],
+    trackedChanges: { insertions: 1, deletions: 1, count: 2, samples: ["挿入：「追記」"] },
+    hasPageNumbers: false,
+    fontCounts: { "MS 明朝": 5, "游ゴシック": 1 },
+    fontSizeCounts: { "10.5": 5, "12": 1 },
+  },
+});
+const formatFindings = runLocalChecks(formatDoc, ["format"], { minCharacters: 5000 });
+assert.equal(formatFindings.some((f) => f.groupKey === "format::word-comments"), true, "Wordコメント残りを検出する");
+assert.equal(formatFindings.some((f) => f.groupKey === "format::tracked-changes"), true, "変更履歴残りを検出する");
+assert.equal(formatFindings.some((f) => f.groupKey === "format::min-characters"), true, "最低文字数不足を検出する");
+assert.equal(formatFindings.some((f) => f.groupKey === "format::heading-number-jump"), true, "章番号の飛びを検出する");
+assert.equal(formatFindings.some((f) => f.groupKey === "format::font-mix"), true, "本文フォント混在を検出する");
+
+// 2. 未完成メモ・括弧不一致・口語表現・句読点指定・文体指定
+const writingExtDoc = makeDocument([
+  "ここはTODOとして残している（仮）。",
+  "先行研究（田中, 2020) を参照した。",
+  "やっぱりすごく重要な結果である。",
+  "本研究では、調査を実施します。",
+  "分析の結果，有意な差が見られた。",
+]);
+const writingExtFindings = runLocalChecks(writingExtDoc, ["writing"], {
+  preferredStyle: "plain",
+  preferredPunctuation: "ten-maru",
+});
+assert.equal(writingExtFindings.some((f) => f.groupKey === "writing::draft-placeholder"), true, "未完成メモを検出する");
+assert.equal(writingExtFindings.some((f) => f.groupKey === "writing::bracket-mismatch"), true, "括弧の全角半角不一致を検出する");
+assert.equal(writingExtFindings.some((f) => f.groupKey === "writing::colloquial"), true, "口語表現を検出する");
+assert.equal(writingExtFindings.some((f) => f.groupKey === "writing::style-preference"), true, "指定文体違反を検出する");
+assert.equal(writingExtFindings.some((f) => f.groupKey === "writing::punctuation-style"), true, "指定句読点違反を検出する");
+
+// 3. 図表キャプションと本文参照の双方向突合
+const figCrossDoc = makeDocument([
+  "結果を図1と表2に示す。",
+  "図1 回答者の属性（筆者作成）",
+  "図2 補助グラフ（筆者作成）",
+]);
+const figCrossFindings = runLocalChecks(figCrossDoc, ["figures"]);
+assert.equal(
+  figCrossFindings.some((f) => f.groupKey === "figures::unreferenced-caption" && f.title.includes("図2")),
+  true,
+  "本文中で未参照の図表キャプションを検出する",
+);
+assert.equal(
+  figCrossFindings.some((f) => f.groupKey === "figures::missing-caption" && f.title.includes("表2")),
+  true,
+  "キャプションがない図表参照を検出する",
+);
+
+// 4. 本文中の引用と参考文献一覧の双方向突合
+const citationCrossDoc = makeDocument(
+  [
+    "ブランド経験の概念は重要である（Brakus et al., 2009）。",
+    "また、鈴木（2022）も同様の指摘をしている。",
+  ],
+  {
+    references: [
+      { id: "ref1", text: "Brakus, J. J., Schmitt, B. H., & Zarantonello, L. (2009). Brand experience. Journal of Marketing, 73(3), 52-68." },
+      { id: "ref2", text: "高橋一郎（2018）『マーケティング入門』〇〇出版。" },
+    ],
+  },
+);
+const citationCrossFindings = runLocalChecks(citationCrossDoc, ["citations"]);
+assert.equal(
+  citationCrossFindings.some((f) => f.groupKey === "citations::body-not-in-refs" && f.title.includes("鈴木")),
+  true,
+  "参考文献一覧にない本文引用を検出する",
+);
+assert.equal(
+  citationCrossFindings.some((f) => f.groupKey === "citations::body-not-in-refs" && f.title.includes("Brakus")),
+  false,
+  "参考文献一覧にある引用は誤検出しない",
+);
+assert.equal(
+  citationCrossFindings.some((f) => f.groupKey === "citations::ref-not-in-body" && f.original.includes("高橋一郎")),
+  true,
+  "本文で未引用の参考文献を検出する",
+);
+
+// 5. RQの未回収チェック・調査設計の不足要素・考察と先行研究の接続・過大一般化・統計主張の出典漏れ
+const contentParagraphs = [
+  { id: "p1", index: 1, text: "第1章 はじめに", isHeading: true, headingLevel: 1 },
+  { id: "p2", index: 2, text: "本研究の目的はSNS利用の影響を明らかにすることである。RQ1は利用頻度との関連、RQ2は満足度との関連とする。近年、若年層の利用率は80%に達し増加している。", isHeading: false, headingLevel: null },
+  { id: "p3", index: 3, text: "第2章 調査方法", isHeading: true, headingLevel: 1 },
+  { id: "p4", index: 4, text: "大学生を対象にアンケート調査を実施した。", isHeading: false, headingLevel: null },
+  { id: "p5", index: 5, text: "第3章 結果と考察", isHeading: true, headingLevel: 1 },
+  { id: "p6", index: 6, text: "分析の結果、RQ1は支持された。この結果から、すべての消費者が同じ行動をとることは間違いなく明らかである。" + "考察を述べる。".repeat(35), isHeading: false, headingLevel: null },
+];
+const contentDoc = {
+  paragraphs: contentParagraphs,
+  sections: [
+    { id: "section-1", heading: "第1章 はじめに", level: 1, paragraphs: [contentParagraphs[1]] },
+    { id: "section-2", heading: "第2章 調査方法", level: 1, paragraphs: [contentParagraphs[3]] },
+    { id: "section-3", heading: "第3章 考察", level: 1, paragraphs: [contentParagraphs[5]] },
+  ],
+  headings: [contentParagraphs[0], contentParagraphs[2], contentParagraphs[4]],
+  tables: [],
+  footnotes: [],
+  references: [],
+  stats: {
+    characters: contentParagraphs.reduce((s, p) => s + p.text.length, 0),
+    paragraphs: contentParagraphs.length,
+    headings: 3,
+    tables: 0,
+    figures: 0,
+    footnotes: 0,
+    references: 0,
+  },
+};
+const logicFindings = runLocalChecks(contentDoc, ["logic"]);
+assert.equal(
+  logicFindings.some((f) => f.groupKey === "logic::unresolved-questions" && f.title.includes("RQ2")),
+  true,
+  "未回収のRQ2を検出する",
+);
+assert.equal(
+  logicFindings.some((f) => f.groupKey === "logic::unresolved-questions" && f.title.includes("RQ1")),
+  false,
+  "回収済みのRQ1は誤検出しない",
+);
+
+const completionFindings = runLocalChecks(contentDoc, ["completion"]);
+const designFinding = completionFindings.find((f) => f.groupKey === "completion::design-elements");
+assert.equal(Boolean(designFinding), true, "調査設計の不足要素を検出する");
+assert.equal(designFinding.original.includes("対象人数・サンプル数"), true, "不足要素に人数が含まれる");
+assert.equal(designFinding.original.includes("調査対象・選定理由"), false, "記述済みの対象は不足要素に含めない");
+assert.equal(completionFindings.some((f) => f.groupKey === "completion::discussion-citation"), true, "考察に先行研究引用がないことを検出する");
+assert.equal(completionFindings.some((f) => f.groupKey === "completion::overgeneralization"), true, "過大一般化表現を検出する");
+assert.equal(completionFindings.some((f) => f.groupKey === "completion::stat-source"), true, "背景の数値主張の出典漏れ候補を検出する");
+
+// 6. マスク済みレビュー用プロンプト生成
+const promptDoc = makeDocument(["連絡先は test@example.com です。本研究の目的を述べる。"]);
+const generatedPrompt = buildReviewPrompt(promptDoc, []);
+assert.equal(generatedPrompt.includes("test@example.com"), false, "レビュー用プロンプトでメールアドレスをマスクする");
+assert.equal(generatedPrompt.includes("[メールアドレス]"), true, "マスク記号が入る");
+assert.equal(generatedPrompt.includes("確認してほしい4観点"), true, "4観点ルーブリックを含む");
 
 console.log("Rule verification passed");

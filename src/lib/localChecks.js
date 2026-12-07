@@ -1,12 +1,33 @@
+import { crossCheckCitations } from "./citationMatch.js";
 import { findSensitiveText } from "./privacy.js";
 import { referenceDate } from "./referenceDate.js";
+import {
+  analyzeSections,
+  classifySectionRole,
+  findHeadingNumberJumps,
+  findMissingDesignElements,
+  findUnresolvedQuestions,
+} from "./structureAnalysis.js";
 
-function result({ category, severity = "warning", location, title, original, suggestion, reason, ranges }) {
+function result({
+  category,
+  severity = "warning",
+  location,
+  section = null,
+  groupKey = null,
+  title,
+  original,
+  suggestion,
+  reason,
+  ranges,
+}) {
   return {
     id: crypto.randomUUID(),
     category,
     severity,
     location,
+    section,
+    groupKey: groupKey || `${category}::${title}`,
     title,
     original,
     suggestion,
@@ -31,6 +52,10 @@ function paragraphLocation(paragraph, sectionMap) {
   const base = `本文 ${paragraph.index}段落`;
   const heading = sectionMap?.get(paragraph.id);
   return heading ? `${heading} ＞ ${base}` : base;
+}
+
+function paragraphSection(paragraph, sectionMap) {
+  return sectionMap?.get(paragraph.id) ?? null;
 }
 
 const sentenceSegmenter = typeof Intl !== "undefined" && Intl.Segmenter
@@ -141,7 +166,7 @@ function withoutQuotes(text) {
     .replace(/[“"][^”"]*[”"]/g, "");
 }
 
-function checkStyleMixture(document, sectionMap) {
+function checkStyleMixture(document, sectionMap, options = {}) {
   const politeHits = [];
   const plainHits = [];
   for (const paragraph of document.paragraphs) {
@@ -159,6 +184,37 @@ function checkStyleMixture(document, sectionMap) {
       else if (isPlainSentence(sentence)) plainHits.push({ paragraph, sentence });
     }
   }
+
+  const preferred = options.preferredStyle;
+  if (preferred === "plain" && politeHits.length > 0) {
+    return politeHits.slice(0, 5).map(({ paragraph, sentence }) =>
+      result({
+        category: "誤字脱字・文章表現",
+        location: paragraphLocation(paragraph, sectionMap),
+        section: paragraphSection(paragraph, sectionMap),
+        groupKey: "writing::style-preference",
+        title: "指定文体（である調）と異なる表現",
+        original: sentence,
+        suggestion: `提出要件で「である調」が指定されていますが、「です・ます調」の文が${politeHits.length}件見つかりました。`,
+        reason: "指定した文体と異なる文を最大5件表示しています。",
+      }),
+    );
+  }
+  if (preferred === "polite" && plainHits.length > 0) {
+    return plainHits.slice(0, 5).map(({ paragraph, sentence }) =>
+      result({
+        category: "誤字脱字・文章表現",
+        location: paragraphLocation(paragraph, sectionMap),
+        section: paragraphSection(paragraph, sectionMap),
+        groupKey: "writing::style-preference",
+        title: "指定文体（です・ます調）と異なる表現",
+        original: sentence,
+        suggestion: `提出要件で「です・ます調」が指定されていますが、「である調」の文が${plainHits.length}件見つかりました。`,
+        reason: "指定した文体と異なる文を最大5件表示しています。",
+      }),
+    );
+  }
+
   if (politeHits.length < 3 || plainHits.length < 3) return [];
 
   const minority = politeHits.length <= plainHits.length ? politeHits : plainHits;
@@ -167,12 +223,259 @@ function checkStyleMixture(document, sectionMap) {
     result({
       category: "誤字脱字・文章表現",
       location: paragraphLocation(paragraph, sectionMap),
+      section: paragraphSection(paragraph, sectionMap),
+      groupKey: "writing::style-mixture",
       title: "文体の混在（です・ます／である）",
       original: sentence,
       suggestion: `文書内で「です・ます調」${politeHits.length}文と「である調」${plainHits.length}文が混在しています。研究室の指定に合わせてどちらかへ統一してください。`,
       reason: `少数派の${minorityLabel}の文を最大5件表示しています。どちらかに統一されている場合、この指摘は表示されません。`,
     }),
   );
+}
+
+// 句読点スタイル（、。 vs ，．）の混在・指定違反チェック
+function checkPunctuationConsistency(document, sectionMap, options = {}) {
+  const tenHits = [];
+  const fullCommaHits = [];
+  const maruHits = [];
+  const fullPeriodHits = [];
+
+  for (const paragraph of document.paragraphs) {
+    if (!paragraph.text || paragraph.isHeading || isCaptionParagraph(paragraph)) continue;
+    for (const match of paragraph.text.matchAll(/、/g)) {
+      tenHits.push({ paragraph, index: match.index });
+    }
+    for (const match of paragraph.text.matchAll(/，/g)) {
+      fullCommaHits.push({ paragraph, index: match.index });
+    }
+    for (const match of paragraph.text.matchAll(/。/g)) {
+      maruHits.push({ paragraph, index: match.index });
+    }
+    // 日本語文字の直後にある全角ピリオドのみを句点として扱う
+    for (const match of paragraph.text.matchAll(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}」』）)]．/gu)) {
+      fullPeriodHits.push({ paragraph, index: match.index + 1 });
+    }
+  }
+
+  const findings = [];
+  const preferred = options.preferredPunctuation;
+
+  if (preferred === "ten-maru") {
+    const violations = [...fullCommaHits, ...fullPeriodHits];
+    if (violations.length > 0) {
+      for (const hit of violations.slice(0, 5)) {
+        findings.push(
+          result({
+            category: "誤字脱字・文章表現",
+            location: paragraphLocation(hit.paragraph, sectionMap),
+            section: paragraphSection(hit.paragraph, sectionMap),
+            groupKey: "writing::punctuation-style",
+            title: "指定句読点（「、」「。」）と異なる表記",
+            original: hit.paragraph.text,
+            suggestion: `提出要件で「、」「。」が指定されていますが、「，」「．」が${violations.length}か所見つかりました。Wordの置換（Ctrl+H）で統一できます。`,
+            reason: "該当箇所を最大5件表示しています。",
+            ranges: [[hit.index, hit.index + 1]],
+          }),
+        );
+      }
+      return findings;
+    }
+  } else if (preferred === "comma-period") {
+    const violations = [...tenHits, ...maruHits];
+    if (violations.length > 0) {
+      for (const hit of violations.slice(0, 5)) {
+        findings.push(
+          result({
+            category: "誤字脱字・文章表現",
+            location: paragraphLocation(hit.paragraph, sectionMap),
+            section: paragraphSection(hit.paragraph, sectionMap),
+            groupKey: "writing::punctuation-style",
+            title: "指定句読点（「，」「．」）と異なる表記",
+            original: hit.paragraph.text,
+            suggestion: `提出要件で「，」「．」が指定されていますが、「、」「。」が${violations.length}か所見つかりました。Wordの置換（Ctrl+H）で統一できます。`,
+            reason: "該当箇所を最大5件表示しています。",
+            ranges: [[hit.index, hit.index + 1]],
+          }),
+        );
+      }
+      return findings;
+    }
+  }
+
+  if (tenHits.length >= 3 && fullCommaHits.length >= 3) {
+    const minority = tenHits.length <= fullCommaHits.length ? tenHits : fullCommaHits;
+    const minorityMark = minority === tenHits ? "、" : "，";
+    const seen = new Set();
+    for (const hit of minority) {
+      if (seen.has(hit.paragraph.id)) continue;
+      seen.add(hit.paragraph.id);
+      findings.push(
+        result({
+          category: "誤字脱字・文章表現",
+          location: paragraphLocation(hit.paragraph, sectionMap),
+          section: paragraphSection(hit.paragraph, sectionMap),
+          groupKey: "writing::punctuation-comma-mix",
+          title: "読点の混在（「、」と「，」）",
+          original: hit.paragraph.text,
+          suggestion: `文書内で「、」${tenHits.length}か所と「，」${fullCommaHits.length}か所が混在しています。研究室の指定に合わせて統一してください。`,
+          reason: `少数派の「${minorityMark}」を含む段落を最大5件表示しています。`,
+          ranges: [[hit.index, hit.index + 1]],
+        }),
+      );
+      if (seen.size >= 5) break;
+    }
+  }
+
+  if (maruHits.length >= 3 && fullPeriodHits.length >= 3) {
+    const minority = maruHits.length <= fullPeriodHits.length ? maruHits : fullPeriodHits;
+    const minorityMark = minority === maruHits ? "。" : "．";
+    const seen = new Set();
+    for (const hit of minority) {
+      if (seen.has(hit.paragraph.id)) continue;
+      seen.add(hit.paragraph.id);
+      findings.push(
+        result({
+          category: "誤字脱字・文章表現",
+          location: paragraphLocation(hit.paragraph, sectionMap),
+          section: paragraphSection(hit.paragraph, sectionMap),
+          groupKey: "writing::punctuation-period-mix",
+          title: "句点の混在（「。」と「．」）",
+          original: hit.paragraph.text,
+          suggestion: `文書内で「。」${maruHits.length}か所と「．」${fullPeriodHits.length}か所が混在しています。研究室の指定に合わせて統一してください。`,
+          reason: `少数派の「${minorityMark}」を含む段落を最大5件表示しています。`,
+          ranges: [[hit.index, hit.index + 1]],
+        }),
+      );
+      if (seen.size >= 5) break;
+    }
+  }
+
+  return findings;
+}
+
+// 未完成メモ・仮文言の消し忘れ検出
+const DRAFT_PLACEHOLDER_PATTERN =
+  /(?:\b(?:TODO|FIXME|TBD|XXX)\b|〇〇|○○|[（(]仮[）)]|【\s*要確認\s*】|要確認|あとで書く|後で書く|ここに[^。]{0,12}(?:書く|入れる|追記)|？？|\?\?\?)/gi;
+
+function checkDraftPlaceholders(document, sectionMap) {
+  const findings = [];
+  for (const paragraph of document.paragraphs) {
+    if (!paragraph.text) continue;
+    const matches = [...paragraph.text.matchAll(DRAFT_PLACEHOLDER_PATTERN)];
+    if (matches.length === 0) continue;
+    const ranges = matches.map((m) => [m.index, m.index + m[0].length]);
+    const labels = [...new Set(matches.map((m) => m[0]))].join("・");
+    findings.push(
+      result({
+        category: "誤字脱字・文章表現",
+        severity: "important",
+        location: paragraphLocation(paragraph, sectionMap),
+        section: paragraphSection(paragraph, sectionMap),
+        groupKey: "writing::draft-placeholder",
+        title: `未完成箇所・メモの消し忘れ候補（「${labels}」）`,
+        original: paragraph.text,
+        suggestion: "執筆途中のメモや仮の伏せ字が残っていないか確認し、本文を整えてください。",
+        reason: "提出版に仮表記や作業メモが残ると大きな減点要因になります。意図的な匿名表記であれば無視してください。",
+        ranges,
+      }),
+    );
+    if (findings.length >= 10) break;
+  }
+  return findings;
+}
+
+// 括弧の対応崩れ・半角全角の不一致
+const MIXED_BRACKET_PATTERN = /（[^（）()]{1,80}\)|\([^（）()]{1,80}）/g;
+
+function checkBrackets(document, sectionMap) {
+  const findings = [];
+  for (const paragraph of document.paragraphs) {
+    if (!paragraph.text || paragraph.isHeading) continue;
+    const text = paragraph.text;
+
+    const mixedMatches = [...text.matchAll(MIXED_BRACKET_PATTERN)];
+    if (mixedMatches.length > 0) {
+      findings.push(
+        result({
+          category: "誤字脱字・文章表現",
+          location: paragraphLocation(paragraph, sectionMap),
+          section: paragraphSection(paragraph, sectionMap),
+          groupKey: "writing::bracket-mismatch",
+          title: "括弧の全角・半角が不一致です",
+          original: text,
+          suggestion: "開き括弧と閉じ括弧の全角・半角を揃えてください（例：（…）または (…)）。",
+          reason: "赤く表示した箇所で、全角と半角の括弧が対になっています。",
+          ranges: mixedMatches.map((m) => [m.index, m.index + m[0].length]),
+        }),
+      );
+      if (findings.length >= 5) break;
+      continue;
+    }
+
+    // 箇条書きの "1)" "a)" のような先頭番号を除いて開き・閉じの数を比較
+    const withoutListMarker = text.replace(/^\s*(?:\d+|[a-zA-Z]|[ア-ン])[）)]/, "");
+    const pairs = [
+      ["「", "」"],
+      ["『", "』"],
+      ["（", "）"],
+    ];
+    for (const [open, close] of pairs) {
+      const openCount = (withoutListMarker.match(new RegExp(escapeRegExp(open), "g")) ?? []).length;
+      const closeCount = (withoutListMarker.match(new RegExp(escapeRegExp(close), "g")) ?? []).length;
+      if (openCount !== closeCount) {
+        findings.push(
+          result({
+            category: "誤字脱字・文章表現",
+            location: paragraphLocation(paragraph, sectionMap),
+            section: paragraphSection(paragraph, sectionMap),
+            groupKey: "writing::bracket-unclosed",
+            title: `括弧「${open}${close}」の閉じ忘れ・対応崩れの可能性`,
+            original: text,
+            suggestion: `段落内で「${open}」が${openCount}個、「${close}」が${closeCount}個あります。閉じ忘れや余分な括弧がないか確認してください。`,
+            reason: "複数段落にまたがる引用などの場合は無視してください。",
+          }),
+        );
+        break;
+      }
+    }
+    if (findings.length >= 5) break;
+  }
+  return findings;
+}
+
+// 口語・話し言葉表現の検出（引用外）
+const COLLOQUIAL_PATTERN =
+  /(?:やっぱり|すごく|めっちゃ|めちゃめちゃ|ちゃんと|とてもすごく|〜とか|[ぁ-んァ-ヶ一-龥]ちゃう|じゃない(?:か|と|ので|です|だ)|(?:^|[。！？]\s*)(?:なので|だけど|でも)[、，])/;
+
+function checkColloquialLanguage(document, sectionMap) {
+  const findings = [];
+  for (const paragraph of document.paragraphs) {
+    if (!paragraph.text || paragraph.isHeading || isCaptionParagraph(paragraph)) continue;
+    for (const sentence of splitSentences(paragraph.text)) {
+      const prose = withoutQuotes(sentence);
+      const match = prose.match(COLLOQUIAL_PATTERN);
+      if (!match) continue;
+      const token = match[0].replace(/^[。！？\s]+/, "");
+      const indexInOriginal = sentence.indexOf(token);
+      findings.push(
+        result({
+          category: "誤字脱字・文章表現",
+          severity: "info",
+          location: paragraphLocation(paragraph, sectionMap),
+          section: paragraphSection(paragraph, sectionMap),
+          groupKey: "writing::colloquial",
+          title: `話し言葉・口語表現の可能性（「${token}」）`,
+          original: sentence,
+          suggestion: "論文の地の文では、書き言葉（例：「したがって」「しかし」「非常に」「〜ではない」）へ言い換えられないか確認してください。",
+          reason: "引用部分（「」内）を除いて検出しています。インタビュー発話の要約など意図的な場合は無視してください。",
+          ranges: indexInOriginal >= 0 ? [[indexInOriginal, indexInOriginal + token.length]] : undefined,
+        }),
+      );
+      break;
+    }
+    if (findings.length >= 5) break;
+  }
+  return findings;
 }
 
 // 同一文書内に両方の表記が現れた場合だけ指摘するペア
@@ -217,6 +520,7 @@ function checkVariantSpelling(fullText) {
           category: "誤字脱字・文章表現",
           severity: "info",
           location: "文書全体",
+          groupKey: "writing::variant-spelling",
           title: `表記ゆれ：「${first}」と「${second}」`,
           original: `「${first}」${firstCount}回、「${second}」${secondCount}回が同じ文書内で使われています。`,
           suggestion: "どちらかの表記に統一してください。WordのCtrl+Hですべて置換できます。",
@@ -249,6 +553,8 @@ function checkRepeatedSentences(document, sectionMap) {
         category: "誤字脱字・文章表現",
         severity: "info",
         location: paragraphLocation(paragraph, sectionMap),
+        section: paragraphSection(paragraph, sectionMap),
+        groupKey: "writing::repeated-sentence",
         title: "同じ文が繰り返されています",
         original: sentence,
         suggestion: first.paragraph === paragraph
@@ -275,6 +581,8 @@ function checkAuthorOpinion(paragraph, sectionMap) {
     return result({
       category: "誤字脱字・文章表現",
       location: paragraphLocation(paragraph, sectionMap),
+      section: paragraphSection(paragraph, sectionMap),
+      groupKey: "writing::author-opinion",
       title: explicit ? "主観的な表現" : "「思う」の使用",
       original: sentence,
       suggestion: "筆者の判断を述べている場合は、判断の根拠となる資料や分析結果を示してください。",
@@ -284,12 +592,15 @@ function checkAuthorOpinion(paragraph, sectionMap) {
   return null;
 }
 
-function checkWriting(document, sectionMap) {
+function checkWriting(document, sectionMap, options = {}) {
   const findings = [];
   const fullText = document.paragraphs.map((paragraph) => paragraph.text).join("\n");
   let asciiCommaFindings = 0;
   let duplicateFindings = 0;
   let fullwidthFindings = 0;
+
+  findings.push(...checkDraftPlaceholders(document, sectionMap));
+
   for (const paragraph of document.paragraphs) {
     if (!paragraph.text || paragraph.isHeading) continue;
     const opinion = checkAuthorOpinion(paragraph, sectionMap);
@@ -301,6 +612,8 @@ function checkWriting(document, sectionMap) {
         result({
           category: "誤字脱字・文章表現",
           location: paragraphLocation(paragraph, sectionMap),
+          section: paragraphSection(paragraph, sectionMap),
+          groupKey: "writing::duplicate-particle",
           title: `助詞・句読点の重複の可能性（「${duplicateMatch[0]}」）`,
           original: paragraph.text,
           suggestion: `「${duplicateMatch[0]}」の前後を読み直し、書き損じであれば削除してください。`,
@@ -323,6 +636,8 @@ function checkWriting(document, sectionMap) {
           category: "誤字脱字・文章表現",
           severity: "info",
           location: paragraphLocation(paragraph, sectionMap),
+          section: paragraphSection(paragraph, sectionMap),
+          groupKey: "writing::fullwidth-alnum",
           title: `全角英数字を確認（「${fullwidthCharacters}」を赤色で表示）`,
           original: paragraph.text,
           suggestion:
@@ -342,6 +657,8 @@ function checkWriting(document, sectionMap) {
           category: "誤字脱字・文章表現",
           severity: "info",
           location: paragraphLocation(paragraph, sectionMap),
+          section: paragraphSection(paragraph, sectionMap),
+          groupKey: "writing::ascii-comma",
           title: `日本語文中の半角カンマを確認（${commaRanges.length}か所・赤色で表示）`,
           original: paragraph.text,
           suggestion:
@@ -358,6 +675,8 @@ function checkWriting(document, sectionMap) {
         result({
           category: "誤字脱字・文章表現",
           location: paragraphLocation(paragraph, sectionMap),
+          section: paragraphSection(paragraph, sectionMap),
+          groupKey: "writing::long-sentence",
           title: "一文の構造が複雑な可能性",
           original: sentence,
           suggestion:
@@ -368,19 +687,80 @@ function checkWriting(document, sectionMap) {
       );
     }
   }
-  findings.push(...checkStyleMixture(document, sectionMap));
+  findings.push(...checkPunctuationConsistency(document, sectionMap, options));
+  findings.push(...checkBrackets(document, sectionMap));
+  findings.push(...checkColloquialLanguage(document, sectionMap));
+  findings.push(...checkStyleMixture(document, sectionMap, options));
   findings.push(...checkVariantSpelling(fullText));
   return [...findings, ...checkRepeatedSentences(document, sectionMap)];
 }
 
-function checkFormat(document) {
+function checkFormat(document, sectionMap, options = {}) {
   const findings = [];
+  const meta = document.metadata;
+
+  // Wordコメント・変更履歴の消し忘れチェック
+  if (meta?.comments?.length > 0) {
+    const preview = meta.comments
+      .slice(0, 3)
+      .map((c) => `${c.author ? `[${c.author}] ` : ""}${c.text.slice(0, 60)}`)
+      .join("\n");
+    findings.push(
+      result({
+        category: "書式・提出形式",
+        severity: "important",
+        location: "文書全体（Wordコメント）",
+        groupKey: "format::word-comments",
+        title: `未削除のWordコメントが${meta.comments.length}件残っています`,
+        original: preview,
+        suggestion: "提出前にWordの「校閲」タブからコメントを確認し、不要なコメントをすべて削除してください。",
+        reason: "指導教員や本人とのやり取りのコメントが残ったまま提出するミスを防ぎます。",
+      }),
+    );
+  }
+
+  if (meta?.trackedChanges?.count > 0) {
+    findings.push(
+      result({
+        category: "書式・提出形式",
+        severity: "important",
+        location: "文書全体（変更履歴）",
+        groupKey: "format::tracked-changes",
+        title: `未反映の変更履歴が${meta.trackedChanges.count}件残っています`,
+        original:
+          meta.trackedChanges.samples?.join("\n") ||
+          `挿入 ${meta.trackedChanges.insertions}件・削除 ${meta.trackedChanges.deletions}件`,
+        suggestion: "Wordの「校閲」タブで変更履歴を「すべての変更を承諾」し、変更履歴の記録をオフにしてから提出してください。",
+        reason: "変更履歴が残っていると、閲覧環境によって削除したはずの文や赤字が表示されることがあります。",
+      }),
+    );
+  }
+
+  // 任意の提出要件（最低文字数）
+  const minChars = Number(options.minCharacters);
+  if (Number.isFinite(minChars) && minChars > 0 && (document.stats?.characters ?? 0) < minChars) {
+    const diff = minChars - (document.stats?.characters ?? 0);
+    findings.push(
+      result({
+        category: "書式・提出形式",
+        severity: "important",
+        location: "文書全体",
+        groupKey: "format::min-characters",
+        title: `指定文字数に約${diff.toLocaleString()}文字不足しています`,
+        original: `現在の本文文字数：${(document.stats?.characters ?? 0).toLocaleString()}文字（指定：${minChars.toLocaleString()}文字以上）`,
+        suggestion: "参考文献や表内の文字数を含めるかどうかは提出要項を確認し、不足している場合は考察や説明を補ってください。",
+        reason: "設定した提出要件（最低文字数）と本文抽出文字数を比較しています。",
+      }),
+    );
+  }
+
   if (document.headings.length === 0 && document.stats.paragraphs >= 5) {
     findings.push(
       result({
         category: "書式・提出形式",
         severity: "important",
         location: "文書全体",
+        groupKey: "format::no-headings",
         title: "見出しスタイルが見つかりません",
         original: "見出し1・見出し2として認識された段落がありません。",
         suggestion: "章・節タイトルにWordの見出しスタイルを設定してください。",
@@ -388,6 +768,7 @@ function checkFormat(document) {
       }),
     );
   }
+
   let levelJumpFindings = 0;
   let previousLevel = null;
   for (const heading of document.headings) {
@@ -398,6 +779,8 @@ function checkFormat(document) {
         result({
           category: "書式・提出形式",
           location: `本文 ${heading.index}段落`,
+          section: heading.text,
+          groupKey: "format::heading-level-jump",
           title: `見出しレベルの飛び（見出し${previousLevel} → 見出し${level}）`,
           original: heading.text,
           suggestion: `直前の見出しレベル${previousLevel}から見出し${level}へ飛んでいます。間のレベルを使うか、見出しスタイルの設定を確認してください。`,
@@ -407,10 +790,105 @@ function checkFormat(document) {
     }
     previousLevel = level;
   }
+
+  // 章・節番号の飛び
+  for (const jump of findHeadingNumberJumps(document.headings).slice(0, 3)) {
+    findings.push(
+      result({
+        category: "書式・提出形式",
+        location: `本文 ${jump.heading.index}段落`,
+        section: jump.heading.text,
+        groupKey: "format::heading-number-jump",
+        title: `章・節番号の飛びの可能性（${jump.previousNumber} → ${jump.currentNumber}）`,
+        original: `直前：「${jump.previousHeading.text}」\n該当：「${jump.heading.text}」`,
+        suggestion: "章や節を削除・並べ替えた際の番号振り直し忘れがないか確認してください。",
+        reason: "同じ階層の番号が連続していない見出しを抽出しています。",
+      }),
+    );
+  }
+
+  // ページ番号フィールドの有無（本格的な論文規模のみ）
+  if (
+    meta &&
+    meta.hasPageNumbers === false &&
+    document.headings.length >= 3 &&
+    (document.stats?.characters ?? 0) >= 2000
+  ) {
+    findings.push(
+      result({
+        category: "書式・提出形式",
+        severity: "info",
+        location: "ヘッダー・フッター",
+        groupKey: "format::page-numbers",
+        title: "ページ番号の設定を確認",
+        original: "ヘッダー・フッター内にWordのページ番号フィールドが見つかりませんでした。",
+        suggestion: "提出要項でページ番号が必要な場合は、Wordの「挿入」→「ページ番号」から設定してください。",
+        reason: "XML上のPAGEフィールドの有無を確認しています。手入力や特殊な書式の場合は無視してください。",
+      }),
+    );
+  }
+
+  // 本文フォント・文字サイズの混在（明示指定が複数ある場合）
+  if (meta?.fontCounts) {
+    const entries = Object.entries(meta.fontCounts).sort((a, b) => b[1] - a[1]);
+    if (entries.length >= 2 && entries[0][1] >= 3) {
+      const [mainFont] = entries[0];
+      const minorityFonts = entries.slice(1).filter(([, count]) => count >= 1 && count <= entries[0][1]);
+      if (minorityFonts.length > 0) {
+        const minorityNames = new Set(minorityFonts.map(([name]) => name));
+        const affected = document.paragraphs
+          .filter(
+            (p) =>
+              p.text &&
+              !p.isHeading &&
+              (p.fonts ?? []).some((font) => minorityNames.has(font)),
+          )
+          .slice(0, 2);
+        findings.push(
+          result({
+            category: "書式・提出形式",
+            severity: "info",
+            location: affected[0] ? paragraphLocation(affected[0], sectionMap) : "文書全体",
+            section: affected[0] ? paragraphSection(affected[0], sectionMap) : null,
+            groupKey: "format::font-mix",
+            title: "本文フォントの混在を確認",
+            original:
+              `主な指定フォント：${mainFont}（${entries[0][1]}段落）\n別のフォント：${minorityFonts.map(([n, c]) => `${n}（${c}段落）`).join("、")}` +
+              (affected[0] ? `\n例：${affected[0].text.slice(0, 80)}` : ""),
+            suggestion: "外部からのコピー＆ペーストで別フォントが混ざっていないか確認し、本文フォントを統一してください。",
+            reason: "段落に直接指定されたフォント名を集計しています。英字フォントやコード表記など意図的な使い分けは無視してください。",
+          }),
+        );
+      }
+    }
+  }
+
+  if (meta?.fontSizeCounts) {
+    const entries = Object.entries(meta.fontSizeCounts).sort((a, b) => b[1] - a[1]);
+    if (entries.length >= 2 && entries[0][1] >= 3) {
+      const [mainSize] = entries[0];
+      const minoritySizes = entries.slice(1).filter(([size]) => Math.abs(Number(size) - Number(mainSize)) >= 1);
+      if (minoritySizes.length > 0) {
+        findings.push(
+          result({
+            category: "書式・提出形式",
+            severity: "info",
+            location: "文書全体",
+            groupKey: "format::font-size-mix",
+            title: "本文の文字サイズの混在を確認",
+            original: `主な文字サイズ：${mainSize}pt（${entries[0][1]}段落）\n別のサイズ：${minoritySizes.map(([s, c]) => `${s}pt（${c}段落）`).join("、")}`,
+            suggestion: "本文中に意図せず異なる文字サイズ（注釈やコピペ残り等）が混ざっていないか確認してください。",
+            reason: "本文段落に直接指定された文字サイズを集計しています。図表注記などの意図的な変更は無視してください。",
+          }),
+        );
+      }
+    }
+  }
+
   return findings;
 }
 
-function checkLogic(document) {
+function checkLogic(document, sectionMap) {
   const findings = [];
   const fullText = document.paragraphs.map((paragraph) => paragraph.text).join("\n");
   if (!/(目的|研究課題|研究の問い|リサーチクエスチョン|本稿の狙い|本研究の狙い|ねらい)/.test(fullText)) {
@@ -419,6 +897,7 @@ function checkLogic(document) {
         category: "構成・論理展開",
         severity: "important",
         location: "文書全体",
+        groupKey: "logic::no-purpose",
         title: "研究目的を確認できません",
         original: "「目的」「研究課題」などの記述が検出されませんでした。",
         suggestion: "序論で研究目的または研究上の問いを明確にしてください。",
@@ -431,6 +910,7 @@ function checkLogic(document) {
       result({
         category: "構成・論理展開",
         location: "文書全体",
+        groupKey: "logic::no-conclusion",
         title: "結論・考察の構成を要確認",
         original: "結論や考察に該当する語を検出できませんでした。",
         suggestion: "研究目的への回答を示す章・節があるか確認してください。",
@@ -438,8 +918,88 @@ function checkLogic(document) {
       }),
     );
   }
+
+  // RQ・仮説・研究課題の回収チェック
+  const unresolved = findUnresolvedQuestions(document);
+  if (unresolved.length > 0) {
+    const labels = unresolved.map((item) => item.display).join("・");
+    findings.push(
+      result({
+        category: "構成・論理展開",
+        severity: "warning",
+        location: paragraphLocation(unresolved[0].paragraph, sectionMap),
+        section: paragraphSection(unresolved[0].paragraph, sectionMap),
+        groupKey: "logic::unresolved-questions",
+        title: `前半で設定した${labels}の回収を確認`,
+        original: unresolved
+          .slice(0, 3)
+          .map((item) => `${item.display}：${item.paragraph.text.slice(0, 90)}`)
+          .join("\n"),
+        suggestion: `結果・考察・結論で「${labels}」に対する明確な回答や検証結果を示しているか確認してください。`,
+        reason: "論文前半で番号付きのリサーチクエスチョンや仮説を立てた場合、後半で同じ番号に対応づけて結論づけると論理が明快になります。",
+      }),
+    );
+  }
+
+  // 章構成と文字数バランスの診断
+  const sectionSummaries = analyzeSections(document);
+  const totalChars = document.stats?.characters ?? 0;
+  if (document.headings.length >= 3 && totalChars >= 3000) {
+    const litChars = sectionSummaries
+      .filter((s) => s.role === "literature")
+      .reduce((sum, s) => sum + s.characters, 0);
+    const analysisChars = sectionSummaries
+      .filter((s) => s.role === "results" || s.role === "discussion" || s.role === "conclusion")
+      .reduce((sum, s) => sum + s.characters, 0);
+    if (litChars / totalChars >= 0.55 && analysisChars > 0 && analysisChars / totalChars < 0.2) {
+      findings.push(
+        result({
+          category: "構成・論理展開",
+          severity: "info",
+          location: "章構成全体",
+          groupKey: "logic::section-balance",
+          title: "先行研究と結果・考察の分量バランスを確認",
+          original: `先行研究・理論の章が全体の約${Math.round((litChars / totalChars) * 100)}%を占める一方、結果・考察・結論は約${Math.round((analysisChars / totalChars) * 100)}%です。`,
+          suggestion: "先行研究の整理を研究目的に直結する内容へ絞り込み、自分の分析結果や考察の記述を厚くできないか確認してください。",
+          reason: "見出し名から章の役割を推定して文字数比率を計算しています。文献研究など論文の性質によってはこの比率が自然な場合もあります。",
+        }),
+      );
+    }
+
+    const discussionSections = sectionSummaries.filter(
+      (s) => s.role === "discussion" || s.role === "conclusion",
+    );
+    const discussionChars = discussionSections.reduce((sum, s) => sum + s.characters, 0);
+    if (
+      discussionSections.length > 0 &&
+      discussionChars > 0 &&
+      discussionChars < 500 &&
+      discussionChars / totalChars < 0.08
+    ) {
+      findings.push(
+        result({
+          category: "構成・論理展開",
+          severity: "info",
+          location: discussionSections[0].heading,
+          section: discussionSections[0].heading,
+          groupKey: "logic::short-discussion",
+          title: "考察・結論の分量が短い可能性",
+          original: `考察・結論に該当する章の合計が約${discussionChars}文字（全体の約${Math.round((discussionChars / totalChars) * 100)}%）です。`,
+          suggestion: "結果の解釈、先行研究との比較、研究目的への回答、学術的・実務的示唆、研究の限界が十分に書けているか確認してください。",
+          reason: "卒論の説得力は考察と結論の厚みで大きく変わります。",
+        }),
+      );
+    }
+  }
+
   return findings;
 }
+
+const OVERGENERALIZATION_PATTERN =
+  /(?:絶対に|確実に|間違いなく|に違いない|完全に証明|完全に解明|明らかに原因|すべての(?:人|消費者|企業|学生|社会)が)/;
+
+const FACT_STAT_CLAIM =
+  /(?:\d+(?:\.\d+)?\s*(?:%|％|割|倍|万人|億円|兆円)|(?:急増|増加|減少|拡大|縮小)して(?:いる|おり|きた))/;
 
 function checkCompletionReadiness(document, sectionMap) {
   const findings = [];
@@ -453,10 +1013,6 @@ function checkCompletionReadiness(document, sectionMap) {
   );
   const hasResearchReview = /(先行研究|既存研究|既往研究|関連研究|レビュー|理論|概念|定義)/.test(fullText);
   const hasSurveyOrInterview = /(調査|アンケート|インタビュー|質問紙|実験|観察|フィールドワーク|内容分析|ケーススタディ)/.test(fullText);
-  const hasDesignDetails =
-    /(調査対象|対象者|調査日|調査期間|選定理由|質問項目|分析方法|分析ソフト|使用ソフト|ソフト名|バージョン|サンプル|回答者|手続き|有効回答|回収|尺度|因子分析|回帰分析|相関分析|共分散|SPSS|Excel|R|Python|AMOS|KH Coder|jamovi|SmartPLS)/i.test(
-      fullText,
-    );
   const hasResultSection = /(結果|分析結果|調査結果|検証結果)/.test(fullText);
   const hasDiscussionLanguage = /(考察|示唆|解釈|要因|理由|比較|明らかになった|と考えられる|総合的検討|結論|まとめ)/.test(
     fullText,
@@ -471,6 +1027,7 @@ function checkCompletionReadiness(document, sectionMap) {
         category: "研究内容・妥当性",
         severity: "info",
         location: "調査・分析の前後",
+        groupKey: "completion::review-to-survey",
         title: "先行研究から調査へつながっているか確認",
         original: "調査・分析に関する語は見つかりましたが、先行研究や概念整理の語が少ない可能性があります。",
         suggestion:
@@ -481,20 +1038,25 @@ function checkCompletionReadiness(document, sectionMap) {
     );
   }
 
-  if (hasSurveyOrInterview && !hasDesignDetails) {
-    findings.push(
-      result({
-        category: "研究内容・妥当性",
-        severity: "info",
-        location: "調査方法",
-        title: "調査設計の具体性を確認",
-        original: "調査や分析への言及があります。",
-        suggestion:
-          "調査対象、選定理由、調査日・期間、質問項目、分析方法、使用ソフトなどを方法の章で説明しているか確認してください。",
-        reason:
-          "初稿へのコメントでは、結果だけでなく調査設計を具体的に書くよう求める指摘が目立ちました。",
-      }),
-    );
+  // 調査設計の5要素のうち不足している項目を個別に特定
+  if (hasSurveyOrInterview) {
+    const missingElements = findMissingDesignElements(fullText);
+    if (missingElements.length > 0) {
+      findings.push(
+        result({
+          category: "研究内容・妥当性",
+          severity: missingElements.length >= 4 ? "warning" : "info",
+          location: "調査方法",
+          groupKey: "completion::design-elements",
+          title: `調査設計で不足している可能性がある要素（${missingElements.length}項目）`,
+          original: `検出されなかった要素：${missingElements.join("・")}`,
+          suggestion:
+            `方法の章で「${missingElements.join("」「")}」が具体的に説明されているか確認してください。`,
+          reason:
+            "調査・実験を行う論文では、第三者が手続きを再現・検証できる水準で対象・人数・時期・手続き・分析手法を明記することが求められます。",
+        }),
+      );
+    }
   }
 
   if (bulletLikeParagraphs.length >= 3) {
@@ -503,6 +1065,7 @@ function checkCompletionReadiness(document, sectionMap) {
         category: "研究内容・妥当性",
         severity: "info",
         location: "文書全体",
+        groupKey: "completion::bullets",
         title: "箇条書きの使い方を確認",
         original: `箇条書きのような段落を${bulletLikeParagraphs.length}件検出しました。`,
         suggestion:
@@ -528,6 +1091,8 @@ function checkCompletionReadiness(document, sectionMap) {
           category: "研究内容・妥当性",
           severity: "info",
           location: paragraphLocation(paragraph, sectionMap),
+          section: paragraphSection(paragraph, sectionMap),
+          groupKey: "completion::personal-experience",
           title: "個人的経験が根拠になっていないか確認",
           original: paragraph.text,
           suggestion:
@@ -546,6 +1111,7 @@ function checkCompletionReadiness(document, sectionMap) {
         category: "研究内容・妥当性",
         severity: "info",
         location: "結果・考察",
+        groupKey: "completion::result-to-discussion",
         title: "結果を解釈・考察まで進めているか確認",
         original: "結果や分析結果への言及があります。",
         suggestion:
@@ -556,11 +1122,136 @@ function checkCompletionReadiness(document, sectionMap) {
     );
   }
 
+  // 考察セクションに先行研究との接続（引用・言及）があるか確認
+  const sectionSummaries = analyzeSections(document);
+  const discussionSections = sectionSummaries.filter(
+    (s) => s.role === "discussion" && s.characters >= 200,
+  );
+  if (discussionSections.length > 0 && discussionSections.every((s) => !s.hasCitation)) {
+    findings.push(
+      result({
+        category: "研究内容・妥当性",
+        severity: "info",
+        location: discussionSections[0].heading,
+        section: discussionSections[0].heading,
+        groupKey: "completion::discussion-citation",
+        title: "考察で先行研究と照合しているか確認",
+        original: `「${discussionSections[0].heading}」内に先行研究への言及や引用表記が検出されませんでした。`,
+        suggestion:
+          "自分の分析結果が先行研究の知見と一致するのか、あるいは異なる新しい点があるのかを対比して論じると考察の説得力が高まります。",
+        reason: "考察の章に引用表記や「先行研究」等の語が含まれているかを確認しています。",
+      }),
+    );
+  }
+
+  // 研究の限界・今後の課題の有無
+  if (
+    (document.stats?.characters ?? 0) >= 3000 &&
+    (hasResultSection || hasDiscussionLanguage) &&
+    !/(限界|制約|今後の課題|残された課題|今後の展望|課題として|limitation)/i.test(fullText)
+  ) {
+    findings.push(
+      result({
+        category: "研究内容・妥当性",
+        severity: "info",
+        location: "考察・結論",
+        groupKey: "completion::limitations",
+        title: "研究の限界・今後の課題への言及を確認",
+        original: "「限界」「今後の課題」「制約」などに該当する記述が検出されませんでした。",
+        suggestion:
+          "サンプルの偏り・対象範囲・分析手法上の制約など、本研究の限界と今後の研究課題を結論付近で簡潔に述べることを検討してください。",
+        reason: "研究の限界を自ら認識して明記することは、論文の客観性と学術的誠実さを高めます。",
+      }),
+    );
+  }
+
+  // 断定的・過大一般化表現
+  let overgenCount = 0;
+  for (const paragraph of bodyParagraphs) {
+    if (overgenCount >= 5) break;
+    for (const sentence of splitSentences(paragraph.text)) {
+      const prose = withoutQuotes(sentence);
+      const match = prose.match(OVERGENERALIZATION_PATTERN);
+      if (!match) continue;
+      overgenCount += 1;
+      const idx = sentence.indexOf(match[0]);
+      findings.push(
+        result({
+          category: "研究内容・妥当性",
+          severity: "info",
+          location: paragraphLocation(paragraph, sectionMap),
+          section: paragraphSection(paragraph, sectionMap),
+          groupKey: "completion::overgeneralization",
+          title: `断定的・過大一般化表現の可能性（「${match[0]}」）`,
+          original: sentence,
+          suggestion:
+            "分析データや引用文献の範囲を超えて断定していないか確認し、「〜と考えられる」「本調査の範囲では〜が示唆された」など慎重な表現を検討してください。",
+          reason: "学術論文では、根拠の範囲を超えた強い断定を避けるのが原則です。",
+          ranges: idx >= 0 ? [[idx, idx + match[0].length]] : undefined,
+        }),
+      );
+      break;
+    }
+  }
+
+  // 導入・背景・先行研究での数値・統計的事実主張に対する出典・図表参照漏れ候補
+  let statSourceCount = 0;
+  for (const [index, paragraph] of document.paragraphs.entries()) {
+    if (statSourceCount >= 5) break;
+    if (!paragraph.text || paragraph.isHeading || isCaptionParagraph(paragraph)) continue;
+    const secHeading = paragraphSection(paragraph, sectionMap);
+    const role = classifySectionRole(secHeading);
+    // 自分の調査結果・方法を述べる章は除外し、背景・先行研究・未分類の文脈を対象とする
+    if (role === "method" || role === "results" || role === "discussion") continue;
+
+    const sentences = splitSentences(paragraph.text);
+    let offset = 0;
+    for (const [sentenceIndex, sentence] of sentences.entries()) {
+      const start = paragraph.text.indexOf(sentence, offset);
+      offset = start + sentence.length;
+      const prose = withoutQuotes(sentence.normalize("NFKC"));
+      if (!FACT_STAT_CLAIM.test(prose)) continue;
+      if (/本(?:研究|調査|稿)|アンケート|回答者|有効回答|サンプル|対象者|図\s*\d|表\s*\d/.test(prose)) {
+        continue;
+      }
+      const next = (sentences[sentenceIndex + 1] ?? document.paragraphs[index + 1]?.text ?? "")
+        .trim()
+        .normalize("NFKC");
+      const hasNote = paragraph.noteOffsets?.some((position) => position > start && position <= offset);
+      if (hasNote || CITATION_CUE.test(prose) || (STANDALONE_CITATION.test(next) && CITATION_CUE.test(next))) {
+        continue;
+      }
+      statSourceCount += 1;
+      findings.push(
+        result({
+          category: "研究内容・妥当性",
+          severity: "info",
+          location: paragraphLocation(paragraph, sectionMap),
+          section: secHeading,
+          groupKey: "completion::stat-source",
+          title: "数値・動向の記述に出典があるか確認",
+          original: sentence,
+          suggestion: "外部の統計値や市場動向に言及している場合は、出典（機関名・年など）または参照図表を明記してください。",
+          reason: "背景・導入などで割合や増減に言及しつつ、文中に引用表記や脚注が見当たらない箇所を抽出しています。",
+        }),
+      );
+      break;
+    }
+  }
+
   return findings;
 }
 
 function toHalfwidthNumber(value) {
   return Number(value.replace(/[０-９]/g, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xfee0)));
+}
+
+function normalizeFigureLabel(kind, rawNum) {
+  const half = rawNum
+    .normalize("NFKC")
+    .replace(/\s+/g, "")
+    .replace(/[－.．]/g, "-");
+  return `${kind}${half}`;
 }
 
 function missingNumberFindings(fullText, kind) {
@@ -583,6 +1274,7 @@ function missingNumberFindings(fullText, kind) {
     result({
       category: "図表",
       location: "文書全体",
+      groupKey: `figures::missing-number-${kind}`,
       title: `${kind}番号に欠番の可能性（${missing.map((number) => `${kind}${number}`).join("・")}）`,
       original: `本文中で参照されている${kind}番号：${numbers.map((number) => `${kind}${number}`).join("、")}`,
       suggestion: `${missing.map((number) => `${kind}${number}`).join("・")}が本文で参照されていません。番号の振り直し忘れ、または${kind}の削除に伴う参照の消し忘れがないか確認してください。`,
@@ -591,7 +1283,76 @@ function missingNumberFindings(fullText, kind) {
   ];
 }
 
-function checkFigures(document) {
+function checkFigureCrossReferences(document, sectionMap) {
+  const findings = [];
+  const captionRegex = /^\s*(図|表)\s*([0-9０-９]+(?:\s*[-－.．]\s*[0-9０-９]+)?)/;
+  const refRegex = /(図|表)\s*([0-9０-９]+(?:\s*[-－.．]\s*[0-9０-９]+)?)/g;
+
+  const captions = new Map();
+  const captionIds = new Set();
+  for (const paragraph of document.paragraphs) {
+    const match = paragraph.text.match(captionRegex);
+    if (!match) continue;
+    const label = normalizeFigureLabel(match[1], match[2]);
+    if (!captions.has(label)) {
+      captions.set(label, paragraph);
+      captionIds.add(paragraph.id);
+    }
+  }
+
+  if (captions.size === 0) return findings;
+
+  const referenced = new Map();
+  for (const paragraph of document.paragraphs) {
+    if (captionIds.has(paragraph.id) || paragraph.isHeading) continue;
+    for (const match of paragraph.text.matchAll(refRegex)) {
+      const label = normalizeFigureLabel(match[1], match[2]);
+      if (!referenced.has(label)) {
+        referenced.set(label, paragraph);
+      }
+    }
+  }
+
+  // キャプションはあるのに本文で一度も参照されていない図表
+  const unreferencedCaptions = [...captions.entries()].filter(([label]) => !referenced.has(label));
+  for (const [label, paragraph] of unreferencedCaptions.slice(0, 5)) {
+    findings.push(
+      result({
+        category: "図表",
+        severity: "warning",
+        location: paragraphLocation(paragraph, sectionMap),
+        section: paragraphSection(paragraph, sectionMap),
+        groupKey: "figures::unreferenced-caption",
+        title: `本文中で参照されていない図表の可能性（${label}）`,
+        original: paragraph.text,
+        suggestion: `本文中で「${label}に示すとおり」「（${label}参照）」のように言及し、その図表から何を読み取るべきか説明してください。`,
+        reason: "論文に載せた図表は、必ず本文から番号で参照して説明するのが原則です。",
+      }),
+    );
+  }
+
+  // 本文で参照されているのにキャプション段落が見つからない図表
+  const missingCaptions = [...referenced.entries()].filter(([label]) => !captions.has(label));
+  for (const [label, paragraph] of missingCaptions.slice(0, 5)) {
+    findings.push(
+      result({
+        category: "図表",
+        severity: "warning",
+        location: paragraphLocation(paragraph, sectionMap),
+        section: paragraphSection(paragraph, sectionMap),
+        groupKey: "figures::missing-caption",
+        title: `対応するキャプションが見つからない図表参照（${label}）`,
+        original: paragraph.text,
+        suggestion: `「${label}」の見出し（キャプション）が抜けていないか、番号の打ち間違いがないか確認してください。`,
+        reason: "「図1」「表1」で始まる段落をキャプションとして照合しています。図画像内や表セル内にタイトルを入れている場合は無視してください。",
+      }),
+    );
+  }
+
+  return findings;
+}
+
+function checkFigures(document, sectionMap) {
   const findings = [];
   const fullText = [
     ...document.paragraphs.map((paragraph) => paragraph.text),
@@ -617,6 +1378,7 @@ function checkFigures(document) {
         category: "図表",
         severity: "info",
         location: "図表キャプション",
+        groupKey: "figures::caption-source",
         title: "図表の出典・自作表記を確認",
         original: captionsWithoutSource.slice(0, 3).map((item) => item.text).join("\n"),
         suggestion:
@@ -626,6 +1388,7 @@ function checkFigures(document) {
       }),
     );
   }
+  findings.push(...checkFigureCrossReferences(document, sectionMap));
   findings.push(...missingNumberFindings(fullText, "図"));
   findings.push(...missingNumberFindings(fullText, "表"));
   return findings;
@@ -661,6 +1424,8 @@ function checkMissingSources(document, sectionMap) {
         category: "引用・参考文献",
         severity: "info",
         location: paragraphLocation(paragraph, sectionMap),
+        section: paragraphSection(paragraph, sectionMap),
+        groupKey: definition ? "citations::missing-definition-source" : "citations::missing-discussion-source",
         title: definition ? "用語の定義の出典を確認" : "先行研究・議論の出典を確認",
         original: sentence,
         suggestion: "既存の定義や議論を紹介している場合は、読者が参照先を特定できるよう出典を示してください。",
@@ -679,6 +1444,7 @@ function checkCitations(document, sectionMap) {
         category: "引用・参考文献",
         severity: "important",
         location: "文書末尾",
+        groupKey: "citations::no-references",
         title: "参考文献一覧を認識できません",
         original: "「参考文献」などの見出し以降に文献情報が見つかりませんでした。",
         suggestion: "参考文献一覧の見出しと記載位置を確認してください。",
@@ -697,6 +1463,7 @@ function checkCitations(document, sectionMap) {
         result({
           category: "引用・参考文献",
           location: `参考文献 ${reference.id.replace("ref", "")}`,
+          groupKey: "citations::missing-year",
           title: "発行年が不足している可能性",
           original: reference.text,
           suggestion: "発行年、不明の場合は指定形式の「n.d.」が必要か確認してください。",
@@ -705,6 +1472,40 @@ function checkCitations(document, sectionMap) {
       );
     }
   }
+
+  // 本文中の引用 ↔ 参考文献一覧の双方向突合
+  const { missingInReferences, uncitedReferences } = crossCheckCitations(document);
+  for (const citation of missingInReferences.slice(0, 8)) {
+    findings.push(
+      result({
+        category: "引用・参考文献",
+        severity: "warning",
+        location: citation.paragraph ? paragraphLocation(citation.paragraph, sectionMap) : "脚注",
+        section: citation.paragraph ? paragraphSection(citation.paragraph, sectionMap) : null,
+        groupKey: "citations::body-not-in-refs",
+        title: `参考文献一覧に見つからない引用候補（${citation.author}, ${citation.year ?? "n.d."}）`,
+        original: citation.paragraph ? citation.paragraph.text : citation.raw,
+        suggestion: "本文で引用した文献が参考文献一覧に記載されているか、著者名・発行年の表記が一致しているか確認してください。",
+        reason: "本文中の（著者, 年）表記と参考文献一覧を自動照合しています。訳書や略称（例：省庁名）など表記が異なる場合は手動で確認してください。",
+      }),
+    );
+  }
+
+  for (const refKey of uncitedReferences.slice(0, 8)) {
+    findings.push(
+      result({
+        category: "引用・参考文献",
+        severity: "info",
+        location: `参考文献 ${refKey.id.replace("ref", "")}`,
+        groupKey: "citations::ref-not-in-body",
+        title: "本文中で引用が見つからない参考文献の候補",
+        original: refKey.text,
+        suggestion: "本文または脚注で実際に参照している文献か確認してください。参照していない文献は一覧から外すのが原則です。",
+        reason: "参考文献の筆頭著者・発行年が本文・脚注・表に現れるかを確認しています。孫引きや略称表記の場合は手動で確認してください。",
+      }),
+    );
+  }
+
   return findings;
 }
 
@@ -717,6 +1518,8 @@ function checkEthics(document, sectionMap) {
         (sectionMap?.get(finding.paragraphId) ? `${sectionMap.get(finding.paragraphId)} ＞ ` : "") +
         finding.paragraphId.replace("p", "本文 ") +
         "段落",
+      section: sectionMap?.get(finding.paragraphId) ?? null,
+      groupKey: `ethics::${finding.type}`,
       title: `${finding.type}の可能性`,
       original: finding.value,
       suggestion: "匿名化、削除、または掲載同意の有無を確認してください。",
@@ -725,7 +1528,7 @@ function checkEthics(document, sectionMap) {
   );
 }
 
-export function runLocalChecks(document, selectedChecks) {
+export function runLocalChecks(document, selectedChecks, options = {}) {
   const sectionMap = buildSectionMap(document);
   const checks = {
     format: checkFormat,
@@ -736,5 +1539,5 @@ export function runLocalChecks(document, selectedChecks) {
     citations: checkCitations,
     ethics: checkEthics,
   };
-  return selectedChecks.flatMap((id) => checks[id]?.(document, sectionMap) ?? []);
+  return selectedChecks.flatMap((id) => checks[id]?.(document, sectionMap, options) ?? []);
 }

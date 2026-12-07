@@ -30,6 +30,8 @@ import { parseDocx } from "./lib/docxParser";
 import { runLocalChecks } from "./lib/localChecks";
 import { requestAiReview } from "./lib/aiClient";
 import { verifyBibliography } from "./lib/bibliographyClient";
+import { analyzeSections } from "./lib/structureAnalysis";
+import { buildReviewPrompt } from "./lib/reviewPrompt";
 
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
@@ -38,46 +40,66 @@ const CHECKS = [
     id: "format",
     label: "書式・提出形式",
     short: "書式",
-    description: "Wordの見出しスタイルと見出しレベルの飛びを確認",
-    details: ["見出しスタイルの有無", "見出しレベルの飛び", "ページ番号・目次・表紙・フォント・提出要件は本人が確認"],
+    description: "見出し構造、Wordコメント・変更履歴の残り、ページ番号やフォント混在を確認",
+    details: [
+      "未削除のWordコメント・変更履歴の検出",
+      "見出しスタイルの有無、見出しレベル・章節番号の飛び",
+      "ページ番号フィールドの有無、本文フォント・文字サイズの混在",
+      "提出要件（最低文字数）との照合（任意設定時）",
+      "表紙・余白・目次内容など提出要項の細部は本人が確認",
+    ],
     icon: FileDoc,
   },
   {
     id: "writing",
     label: "誤字脱字・文章表現",
     short: "文章",
-    description: "同じ文の繰り返し、表記ゆれ、文体の混在などを確認",
-    details: ["同じ文の繰り返し、助詞・句読点の重複、全角・半角の混在", "登録した用語の表記ゆれ、文体の混在", "構造が複雑な文の候補（誤字や文法全般の網羅的な検査ではありません）"],
+    description: "未完成メモ、句読点・括弧の崩れ、口語表現、表記ゆれ、文体の混在などを確認",
+    details: [
+      "TODO・（仮）・〇〇など未完成メモの消し忘れ候補",
+      "句読点（、。／，．）や文体（です・ます／である）の混在・指定違反",
+      "括弧の全角半角不一致・閉じ忘れ、助詞・句読点の重複、同じ文の繰り返し",
+      "口語・話し言葉表現、登録した用語の表記ゆれ、構造が複雑な文の候補",
+    ],
     icon: TextAa,
   },
   {
     id: "logic",
     label: "構成・論理展開",
     short: "構成",
-    description: "研究目的や結論・考察に関する語の有無を確認",
-    details: ["研究目的に関する語の有無", "結論・考察に関する語の有無", "目的と結論の対応・論理の妥当性は本人が確認"],
+    description: "研究目的・結論の有無、RQや仮説の回収、章ごとの分量バランスを確認",
+    details: [
+      "研究目的・結論に関する記述の有無",
+      "前半で立てたRQ・仮説・研究課題が後半で回収されているか",
+      "先行研究と結果・考察の章別文字数バランス",
+      "論理展開の説得力・妥当性は本人が確認",
+    ],
     icon: TreeStructure,
   },
   {
     id: "figures",
     label: "図表",
     short: "図表",
-    description: "図表番号の欠番候補とキャプション付近の出典表記を確認",
-    details: ["本文中の図表番号の欠番候補（章別番号は対象外）", "キャプション前後の出典・自作表記", "図表の配置・内容と本文の対応は本人が確認"],
+    description: "図表キャプションと本文参照の対応、欠番、出典表記を確認",
+    details: [
+      "キャプションと本文参照の双方向突合（未参照の図表・キャプション漏れ）",
+      "本文中の図表番号の欠番候補（章別番号は対象外）",
+      "キャプション前後の出典・自作表記",
+      "図表の配置・見やすさ・数値の正確さは本人が確認",
+    ],
     icon: ChartBar,
   },
   {
     id: "citations",
     label: "引用・参考文献",
     short: "引用",
-    description: "本文の出典が必要そうな箇所を確認し、参考文献を書誌情報・Web原典と照合",
+    description: "本文引用と参考文献一覧の突合、出典不足候補、書誌情報・Web原典の照合",
     details: [
-      "参考文献一覧の認識、発行年の記載候補",
-      "定義や先行研究・議論を紹介する文の出典不足候補",
+      "本文中の引用（著者・年）と参考文献一覧の双方向突合",
+      "定義や先行研究・議論を紹介する文の出典不足候補、発行年の記載確認",
       "Crossref・CiNii Researchとの書誌情報照合（外部送信あり）",
       "URL付きWeb資料・PDFの題名、発行元、年を原典と比較（n.d.対応）",
       "一致を確認できなくても、文献が存在しないとは判定しません",
-      "本文の引用と一覧の対応・引用形式・閲覧日は本人が確認",
     ],
     icon: Quotes,
   },
@@ -86,16 +108,22 @@ const CHECKS = [
     label: "研究倫理・個人情報",
     short: "倫理",
     description: "メールアドレス・電話番号・学籍番号の候補を検出",
-    details: ["メールアドレス・電話番号・学籍番号の候補", "氏名・掲載同意・匿名化の適切さは本人が確認", "剽窃・転載許可・生成AI利用の申告は自動判定しません"],
+    details: [
+      "メールアドレス・電話番号・学籍番号の候補",
+      "氏名・掲載同意・匿名化の適切さは本人が確認",
+      "剽窃・転載許可・生成AI利用の申告は自動判定しません",
+    ],
     icon: ShieldCheck,
   },
   {
     id: "completion",
     label: "研究内容・妥当性",
     short: "妥当性",
-    description: "特定の語や表現を手がかりに、研究内容を見直す確認事項を提示",
+    description: "調査設計の不足要素、考察と先行研究の接続、限界の記述、過大一般化を確認",
     details: [
-      "先行研究・調査設計・考察に関する語の有無",
+      "調査設計の5要素（対象・人数・時期・手続き・分析手法）の不足特定",
+      "考察での先行研究との照合、研究の限界・今後の課題への言及有無",
+      "断定的・過大一般化表現、背景の数値主張に対する出典漏れ候補",
       "箇条書きや個人的経験の表現に関する確認候補",
       "研究内容の正しさ・新規性・妥当性は自動判定しません",
     ],
@@ -141,16 +169,23 @@ function SiteHeader() {
   );
 }
 
-function CopyButton({ text, label = "原文をコピー", title = "コピーした文をWordの検索（Ctrl+F）に貼り付けると該当箇所へ移動できます" }) {
+function CopyButton({
+  text,
+  label = "原文をコピー",
+  title = "コピーした文をWordの検索（Ctrl+F）に貼り付けると該当箇所へ移動できます",
+  className = "copy-button",
+  getText,
+}) {
   const [copied, setCopied] = useState(false);
   return (
     <button
-      className="copy-button"
+      className={className}
       type="button"
       title={title}
       onClick={async () => {
         try {
-          await navigator.clipboard.writeText(text);
+          const content = typeof getText === "function" ? getText() : text;
+          await navigator.clipboard.writeText(content);
           setCopied(true);
           window.setTimeout(() => setCopied(false), 2000);
         } catch {
@@ -195,7 +230,7 @@ function ApaReference({ apa }) {
   );
 }
 
-function ResultGuidance({ findings, pending, incomplete }) {
+function ResultGuidance({ findings, resolvedCount, pending, incomplete }) {
   const important = findings.filter((finding) => finding.severity === "important").length;
   const warnings = findings.filter((finding) => finding.severity === "warning").length;
   const infos = findings.filter((finding) => finding.severity === "info").length;
@@ -218,7 +253,7 @@ function ResultGuidance({ findings, pending, incomplete }) {
         <p>
           {findings.length === 0
             ? (pending ? "基本チェックでは指摘がありません。追加チェックの完了まで、結果は更新されます。" : "自動検出できる範囲での結果です。未選択の分類や、ページ番号・引用の対応・研究内容などは自分で確認してください。")
-            : `まずは優先確認 ${important}件、次に修正候補 ${warnings}件を見ます。補足情報 ${infos}件は、余裕があるときに確認してください。`}
+            : `まずは優先確認 ${important}件、次に修正候補 ${warnings}件を見ます。補足情報 ${infos}件は、余裕があるときに確認してください。${resolvedCount > 0 ? `（確認済み ${resolvedCount} / ${findings.length}件）` : ""}`}
         </p>
         {priorityCategories.length > 0 && (
           <p className="guidance-next">
@@ -231,17 +266,218 @@ function ResultGuidance({ findings, pending, incomplete }) {
   );
 }
 
+function SectionOverview({ sections, findings, activeSection, onSelectSection }) {
+  const [open, setOpen] = useState(true);
+  const realSections = sections.filter((section) => section.heading !== "本文");
+  if (realSections.length === 0) return null;
+
+  const countBySection = new Map();
+  for (const finding of findings) {
+    if (!finding.section) continue;
+    countBySection.set(finding.section, (countBySection.get(finding.section) ?? 0) + 1);
+  }
+
+  return (
+    <section className="section-overview" aria-label="章ごとの分量と指摘状況">
+      <div className="section-overview-header">
+        <button
+          type="button"
+          className="section-overview-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((current) => !current)}
+        >
+          {open ? <CaretDown size={16} /> : <CaretRight size={16} />}
+          <TreeStructure size={18} />
+          <strong>章ごとの分量と指摘件数</strong>
+          <span>章をクリックするとその章の指摘だけに絞り込めます</span>
+        </button>
+        {activeSection && (
+          <button
+            type="button"
+            className="section-clear-button"
+            onClick={() => onSelectSection(null)}
+          >
+            章の絞り込みを解除
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="section-bars">
+          {realSections.map((section) => {
+            const count = countBySection.get(section.heading) ?? 0;
+            const percent = Math.round(section.ratio * 100);
+            const isActive = activeSection === section.heading;
+            return (
+              <button
+                type="button"
+                key={section.id}
+                className={`section-bar-row ${isActive ? "is-active" : ""}`}
+                onClick={() => onSelectSection(isActive ? null : section.heading)}
+              >
+                <span className="section-bar-name" title={section.heading}>
+                  {section.heading}
+                </span>
+                <span className="section-bar-track" aria-hidden="true">
+                  <i style={{ width: `${Math.max(2, percent)}%` }} />
+                </span>
+                <span className="section-bar-chars">
+                  {section.characters.toLocaleString()}字 ({percent}%)
+                </span>
+                <span className={`section-bar-count ${count > 0 ? "has-issues" : ""}`}>
+                  {count}件
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function FindingCard({ finding, isResolved, onToggleResolved }) {
+  return (
+    <article className={`finding-card severity-${finding.severity} ${isResolved ? "is-resolved" : ""}`}>
+      <div className="finding-meta">
+        <span>{finding.category}</span>
+        <span className="severity-label">
+          {finding.bibliography?.status === "source_verified"
+            ? "照合済み"
+            : { important: "優先確認", warning: "修正候補", info: "補足情報" }[finding.severity] ?? "補足情報"}
+        </span>
+        <b>{finding.location}</b>
+        <button
+          type="button"
+          className={`resolve-button ${isResolved ? "is-done" : ""}`}
+          onClick={() => onToggleResolved(finding.id)}
+          aria-pressed={isResolved}
+        >
+          <Check size={13} weight="bold" />
+          {isResolved ? "確認済み" : "確認済みにする"}
+        </button>
+      </div>
+      <h4>{finding.title}</h4>
+      <div className="comparison">
+        <div>
+          <div className="comparison-label">
+            <span>確認した箇所</span>
+            <CopyButton text={finding.original} />
+          </div>
+          <p>
+            <HighlightedText text={finding.original} ranges={finding.ranges} />
+          </p>
+        </div>
+        <ArrowRight size={20} />
+        <div>
+          <span>{finding.suggestionLabel ?? "次にやること"}</span>
+          <p>{finding.suggestion}</p>
+        </div>
+      </div>
+      {finding.bibliography?.comparisons?.length > 0 && (
+        <div className="source-comparisons" aria-label="書誌情報の比較">
+          {finding.bibliography.comparisons.map((row) => (
+            <div className={`source-comparison state-${row.state}`} key={row.field}>
+              <div className="source-comparison-heading">
+                <b>{row.field}</b>
+                <span>{{ match: "一致", different: "差異あり", unknown: "要確認", supplement: "追記候補" }[row.state]}</span>
+              </div>
+              <dl>
+                <div><dt>参考文献の記載</dt><dd>{row.provided}</dd></div>
+                <div>
+                  <dt>{finding.suggestionLabel ?? "原典から取得"}</dt>
+                  <dd>{row.source}{row.evidence && <small>根拠：{row.evidence}</small>}</dd>
+                </div>
+              </dl>
+            </div>
+          ))}
+        </div>
+      )}
+      {finding.bibliography?.apa && <ApaReference apa={finding.bibliography.apa} />}
+      <p className="finding-reason">
+        <Info size={16} />
+        {finding.reason}
+      </p>
+      {finding.bibliography?.links && (
+        <div className="bibliography-links">
+          {finding.bibliography.links.source && finding.bibliography.links.source !== finding.bibliography.links.doi && (
+            <a href={finding.bibliography.links.source} target="_blank" rel="noreferrer">
+              {finding.bibliography.bestMatch?.originalUrl || finding.bibliography.status === "manual_source" || finding.bibliography.status?.startsWith("source_") ? "原典を開く" : "原典候補"}
+              <ArrowRight size={15} />
+            </a>
+          )}
+          {finding.bibliography.links.doi && (
+            <a href={finding.bibliography.links.doi} target="_blank" rel="noreferrer">
+              DOIを確認
+              <ArrowRight size={15} />
+            </a>
+          )}
+          {finding.bibliography.links.cinii && (
+            <a href={finding.bibliography.links.cinii} target="_blank" rel="noreferrer">
+              CiNii Research
+              <ArrowRight size={15} />
+            </a>
+          )}
+          {finding.bibliography.links.scholar && (
+            <a href={finding.bibliography.links.scholar} target="_blank" rel="noreferrer">
+              Google Scholarで手動確認
+              <ArrowRight size={15} />
+            </a>
+          )}
+        </div>
+      )}
+    </article>
+  );
+}
+
 function ResultsScreen({ documentData, findings, checkedIds, bibliography, stageText, onStop, onBack }) {
   const [filter, setFilter] = useState("すべて");
+  const [sectionFilter, setSectionFilter] = useState(null);
   const [onlyImportant, setOnlyImportant] = useState(false);
+  const [onlyUnresolved, setOnlyUnresolved] = useState(false);
+  const [groupSimilar, setGroupSimilar] = useState(false);
+  const [openGroups, setOpenGroups] = useState({});
+  const [resolvedIds, setResolvedIds] = useState(() => new Set());
+
   const pending = bibliography.status === "running" || Boolean(stageText);
   const incomplete = ["cancelled", "failed"].includes(bibliography.status);
   const severityOrder = { important: 0, warning: 1, info: 2 };
   const categories = ["すべて", ...new Set(findings.map((finding) => finding.category))];
+  const sectionSummaries = useMemo(() => analyzeSections(documentData), [documentData]);
+
   const visible = findings
-    .filter((finding) => (filter === "すべて" || finding.category === filter) && (!onlyImportant || finding.severity === "important"))
+    .filter(
+      (finding) =>
+        (filter === "すべて" || finding.category === filter) &&
+        (!sectionFilter || finding.section === sectionFilter) &&
+        (!onlyImportant || finding.severity === "important") &&
+        (!onlyUnresolved || !resolvedIds.has(finding.id)),
+    )
     .sort((left, right) => (severityOrder[left.severity] ?? 2) - (severityOrder[right.severity] ?? 2));
+
+  const groupedVisible = useMemo(() => {
+    if (!groupSimilar) return null;
+    const map = new Map();
+    for (const finding of visible) {
+      const key = finding.groupKey || `${finding.category}::${finding.title}`;
+      if (!map.has(key)) {
+        map.set(key, { key, items: [] });
+      }
+      map.get(key).items.push(finding);
+    }
+    return [...map.values()];
+  }, [groupSimilar, visible]);
+
   const important = findings.filter((finding) => finding.severity === "important").length;
+  const resolvedCount = findings.filter((finding) => resolvedIds.has(finding.id)).length;
+
+  function toggleResolved(id) {
+    setResolvedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
 
   return (
     <div className="app-shell">
@@ -252,18 +488,29 @@ function ResultsScreen({ documentData, findings, checkedIds, bibliography, stage
             <ArrowLeft size={19} />
             設定に戻る
           </button>
-          <button
-            className="print-button"
-            type="button"
-            onClick={() => {
-              setFilter("すべて");
-              setOnlyImportant(false);
-              window.setTimeout(() => window.print(), 100);
-            }}
-          >
-            <FileDoc size={17} />
-            結果を印刷 / PDFに保存
-          </button>
+          <div className="results-toolbar-actions">
+            <CopyButton
+              className="print-button"
+              label="詳細レビュー用テキストをコピー"
+              title="個人情報候補をマスクした章構成・抜粋と4観点の確認プロンプトをコピーします（手元のレビューや相談メモに活用できます）"
+              getText={() => buildReviewPrompt(documentData, findings)}
+            />
+            <button
+              className="print-button"
+              type="button"
+              onClick={() => {
+                setFilter("すべて");
+                setSectionFilter(null);
+                setOnlyImportant(false);
+                setOnlyUnresolved(false);
+                setGroupSimilar(false);
+                window.setTimeout(() => window.print(), 100);
+              }}
+            >
+              <FileDoc size={17} />
+              結果を印刷 / PDFに保存
+            </button>
+          </div>
         </div>
 
         <div className="results-heading">
@@ -305,6 +552,13 @@ function ResultsScreen({ documentData, findings, checkedIds, bibliography, stage
           ))}
         </section>
 
+        <SectionOverview
+          sections={sectionSummaries}
+          findings={findings}
+          activeSection={sectionFilter}
+          onSelectSection={setSectionFilter}
+        />
+
         <section className="checked-scope">
           <strong>今回実行した分類：</strong>
           {CHECKS.filter((item) => checkedIds.includes(item.id)).map((item) => item.label).join("・")}
@@ -327,7 +581,7 @@ function ResultsScreen({ documentData, findings, checkedIds, bibliography, stage
         )}
         {stageText && <p className="parsing-note" aria-live="polite">{stageText}</p>}
 
-        <ResultGuidance findings={findings} pending={pending} incomplete={incomplete} />
+        <ResultGuidance findings={findings} resolvedCount={resolvedCount} pending={pending} incomplete={incomplete} />
 
         <div className="results-layout">
           <aside className="filter-panel">
@@ -338,6 +592,14 @@ function ResultsScreen({ documentData, findings, checkedIds, bibliography, stage
             <label className="priority-filter">
               <input type="checkbox" checked={onlyImportant} onChange={(event) => setOnlyImportant(event.target.checked)} />
               優先確認だけ表示
+            </label>
+            <label className="priority-filter">
+              <input type="checkbox" checked={onlyUnresolved} onChange={(event) => setOnlyUnresolved(event.target.checked)} />
+              未確認だけ表示（残 {findings.length - resolvedCount}）
+            </label>
+            <label className="priority-filter">
+              <input type="checkbox" checked={groupSimilar} onChange={(event) => setGroupSimilar(event.target.checked)} />
+              同じ種類の指摘をまとめる
             </label>
             {categories.map((category) => (
               <button
@@ -365,87 +627,68 @@ function ResultsScreen({ documentData, findings, checkedIds, bibliography, stage
           <section className="finding-list">
             <div className="finding-list-title">
               <ListChecks size={23} />
-              <h3>{filter}</h3>
+              <h3>{sectionFilter ? `${filter}（${sectionFilter}）` : filter}</h3>
               <span>{visible.length}件</span>
             </div>
             {visible.length === 0 ? (
               <div className="empty-findings">
                 <Check size={28} weight="bold" />
-                <strong>{onlyImportant ? "この表示条件で優先確認はありません" : pending ? "現在、この分類の指摘はありません" : "この分類で指摘はありません"}</strong>
+                <strong>{onlyImportant || onlyUnresolved || sectionFilter ? "この表示条件に該当する指摘はありません" : pending ? "現在、この分類の指摘はありません" : "この分類で指摘はありません"}</strong>
                 <p>最終確認は必ず学生本人と指導教員が行ってください。</p>
               </div>
+            ) : groupSimilar && groupedVisible ? (
+              groupedVisible.map((group) => {
+                if (group.items.length === 1) {
+                  const finding = group.items[0];
+                  return (
+                    <FindingCard
+                      key={finding.id}
+                      finding={finding}
+                      isResolved={resolvedIds.has(finding.id)}
+                      onToggleResolved={toggleResolved}
+                    />
+                  );
+                }
+                const first = group.items[0];
+                const isOpen = Boolean(openGroups[group.key]);
+                return (
+                  <div className={`finding-group severity-${first.severity}`} key={group.key}>
+                    <button
+                      type="button"
+                      className="finding-group-header"
+                      aria-expanded={isOpen}
+                      onClick={() =>
+                        setOpenGroups((current) => ({ ...current, [group.key]: !isOpen }))
+                      }
+                    >
+                      {isOpen ? <CaretDown size={18} /> : <CaretRight size={18} />}
+                      <span className="finding-group-category">{first.category}</span>
+                      <strong>{first.title}</strong>
+                      <span className="finding-group-count">{group.items.length}件</span>
+                    </button>
+                    {isOpen && (
+                      <div className="finding-group-items">
+                        {group.items.map((finding) => (
+                          <FindingCard
+                            key={finding.id}
+                            finding={finding}
+                            isResolved={resolvedIds.has(finding.id)}
+                            onToggleResolved={toggleResolved}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
             ) : (
               visible.map((finding) => (
-                <article className={`finding-card severity-${finding.severity}`} key={finding.id}>
-                  <div className="finding-meta">
-                    <span>{finding.category}</span>
-                    <span className="severity-label">{finding.bibliography?.status === "source_verified" ? "照合済み" : { important: "優先確認", warning: "修正候補", info: "補足情報" }[finding.severity] ?? "補足情報"}</span>
-                    <b>{finding.location}</b>
-                  </div>
-                  <h4>{finding.title}</h4>
-                  <div className="comparison">
-                    <div>
-                      <div className="comparison-label">
-                        <span>確認した箇所</span>
-                        <CopyButton text={finding.original} />
-                      </div>
-                      <p>
-                        <HighlightedText text={finding.original} ranges={finding.ranges} />
-                      </p>
-                    </div>
-                    <ArrowRight size={20} />
-                    <div>
-                      <span>{finding.suggestionLabel ?? "次にやること"}</span>
-                      <p>{finding.suggestion}</p>
-                    </div>
-                  </div>
-                  {finding.bibliography?.comparisons?.length > 0 && (
-                    <div className="source-comparisons" aria-label="書誌情報の比較">
-                      {finding.bibliography.comparisons.map((row) => (
-                        <div className={`source-comparison state-${row.state}`} key={row.field}>
-                          <div className="source-comparison-heading"><b>{row.field}</b><span>{{ match: "一致", different: "差異あり", unknown: "要確認", supplement: "追記候補" }[row.state]}</span></div>
-                          <dl>
-                            <div><dt>参考文献の記載</dt><dd>{row.provided}</dd></div>
-                            <div><dt>{finding.suggestionLabel ?? "原典から取得"}</dt><dd>{row.source}{row.evidence && <small>根拠：{row.evidence}</small>}</dd></div>
-                          </dl>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {finding.bibliography?.apa && <ApaReference apa={finding.bibliography.apa} />}
-                  <p className="finding-reason">
-                    <Info size={16} />
-                    {finding.reason}
-                  </p>
-                  {finding.bibliography?.links && (
-                    <div className="bibliography-links">
-                      {finding.bibliography.links.source && finding.bibliography.links.source !== finding.bibliography.links.doi && (
-                        <a href={finding.bibliography.links.source} target="_blank" rel="noreferrer">
-                          {finding.bibliography.bestMatch?.originalUrl || finding.bibliography.status === "manual_source" || finding.bibliography.status?.startsWith("source_") ? "原典を開く" : "原典候補"}
-                          <ArrowRight size={15} />
-                        </a>
-                      )}
-                      {finding.bibliography.links.doi && (
-                        <a href={finding.bibliography.links.doi} target="_blank" rel="noreferrer">
-                          DOIを確認
-                          <ArrowRight size={15} />
-                        </a>
-                      )}
-                      {finding.bibliography.links.cinii && (
-                        <a href={finding.bibliography.links.cinii} target="_blank" rel="noreferrer">
-                          CiNii Research
-                          <ArrowRight size={15} />
-                        </a>
-                      )}
-                      {finding.bibliography.links.scholar && (
-                        <a href={finding.bibliography.links.scholar} target="_blank" rel="noreferrer">
-                          Google Scholarで手動確認
-                          <ArrowRight size={15} />
-                        </a>
-                      )}
-                    </div>
-                  )}
-                </article>
+                <FindingCard
+                  key={finding.id}
+                  finding={finding}
+                  isResolved={resolvedIds.has(finding.id)}
+                  onToggleResolved={toggleResolved}
+                />
               ))
             )}
           </section>
@@ -467,6 +710,12 @@ export function App() {
   const [file, setFile] = useState(null);
   const [selected, setSelected] = useState(() => CHECKS.map((item) => item.id));
   const [expanded, setExpanded] = useState([]);
+  const [showRequirements, setShowRequirements] = useState(false);
+  const [requirements, setRequirements] = useState({
+    minCharacters: "",
+    preferredStyle: "auto",
+    preferredPunctuation: "auto",
+  });
   const [isDragging, setIsDragging] = useState(false);
   const [status, setStatus] = useState("idle");
   const [stageText, setStageText] = useState("");
@@ -563,7 +812,12 @@ export function App() {
     const isCurrent = () => reviewControllerRef.current === controller && !controller.signal.aborted;
     const runIds = [...selected];
     setCheckedIds(runIds);
-    setFindings(runLocalChecks(documentData, runIds));
+    const checkOptions = {
+      minCharacters: requirements.minCharacters ? Number(requirements.minCharacters) : null,
+      preferredStyle: requirements.preferredStyle,
+      preferredPunctuation: requirements.preferredPunctuation,
+    };
+    setFindings(runLocalChecks(documentData, runIds, checkOptions));
     const shouldVerify = runIds.includes("citations") && documentData.references.length > 0;
     setBibliography({ status: shouldVerify ? "running" : "idle", done: 0, total: documentData.references.length });
     setStageText("");
@@ -833,6 +1087,63 @@ export function App() {
               );
             })}
           </div>
+
+          <section className="requirements-panel">
+            <button
+              type="button"
+              className="requirements-toggle"
+              aria-expanded={showRequirements}
+              onClick={() => setShowRequirements((current) => !current)}
+            >
+              {showRequirements ? <CaretDown size={17} /> : <CaretRight size={17} />}
+              <GearSix size={18} />
+              <strong>提出要件を指定（任意）</strong>
+              <span>文字数・文体・句読点の指定がある場合</span>
+            </button>
+            {showRequirements && (
+              <div className="requirements-grid">
+                <label>
+                  <span>最低文字数（目安）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1000"
+                    placeholder="例：20000"
+                    value={requirements.minCharacters}
+                    onChange={(event) =>
+                      setRequirements((current) => ({ ...current, minCharacters: event.target.value }))
+                    }
+                  />
+                </label>
+                <label>
+                  <span>文体の指定</span>
+                  <select
+                    value={requirements.preferredStyle}
+                    onChange={(event) =>
+                      setRequirements((current) => ({ ...current, preferredStyle: event.target.value }))
+                    }
+                  >
+                    <option value="auto">指定なし（混在のみ検出）</option>
+                    <option value="plain">である調に統一</option>
+                    <option value="polite">です・ます調に統一</option>
+                  </select>
+                </label>
+                <label>
+                  <span>句読点の指定</span>
+                  <select
+                    value={requirements.preferredPunctuation}
+                    onChange={(event) =>
+                      setRequirements((current) => ({ ...current, preferredPunctuation: event.target.value }))
+                    }
+                  >
+                    <option value="auto">指定なし（混在のみ検出）</option>
+                    <option value="ten-maru">「、」「。」に統一</option>
+                    <option value="comma-period">「，」「．」に統一</option>
+                  </select>
+                </label>
+              </div>
+            )}
+          </section>
 
           {error && (
             <div className="error-message" role="alert">
