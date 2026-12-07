@@ -36,6 +36,13 @@ import { buildReviewPrompt } from "./lib/reviewPrompt";
 import { readGuidelineFile } from "./lib/guidelineFileReader";
 import { parseGuidelinesText } from "./lib/guidelinesParser";
 import { exportCommentedDocx, getExportableFindings } from "./lib/docxCommentExporter";
+import {
+  clearAllSavedGuidelines,
+  loadSavedGuidelinesState,
+  persistSavedGuidelinesState,
+  removeSavedGuideline,
+  upsertSavedGuideline,
+} from "./lib/guidelineStorage";
 
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
@@ -925,6 +932,15 @@ function ResultsScreen({ file, documentData, findings, checkedIds, guidelines, b
   );
 }
 
+const DEFAULT_REQUIREMENTS = {
+  minCharacters: "",
+  maxCharacters: "",
+  paperSize: "",
+  preferredFontSize: "",
+  preferredStyle: "auto",
+  preferredPunctuation: "auto",
+};
+
 export function App() {
   const inputRef = useRef(null);
   const guidelineInputRef = useRef(null);
@@ -935,18 +951,21 @@ export function App() {
   const [selected, setSelected] = useState(() => CHECKS.map((item) => item.id));
   const [expanded, setExpanded] = useState([]);
   const [showRequirements, setShowRequirements] = useState(false);
+  const [savedGuidelines, setSavedGuidelines] = useState(() => loadSavedGuidelinesState());
+  const [rememberGuideline, setRememberGuideline] = useState(true);
   const [guidelineText, setGuidelineText] = useState("");
   const [guidelineError, setGuidelineError] = useState("");
   const [guidelineLoading, setGuidelineLoading] = useState(false);
   const [isGuidelineDragging, setIsGuidelineDragging] = useState(false);
-  const [guidelines, setGuidelines] = useState(null);
-  const [requirements, setRequirements] = useState({
-    minCharacters: "",
-    maxCharacters: "",
-    paperSize: "",
-    preferredFontSize: "",
-    preferredStyle: "auto",
-    preferredPunctuation: "auto",
+  const [guidelines, setGuidelines] = useState(() => {
+    const initial = loadSavedGuidelinesState();
+    const active = initial.items.find((item) => item.id === initial.activeId);
+    return active?.guidelines ?? null;
+  });
+  const [requirements, setRequirements] = useState(() => {
+    const initial = loadSavedGuidelinesState();
+    const active = initial.items.find((item) => item.id === initial.activeId);
+    return active?.requirements ? { ...DEFAULT_REQUIREMENTS, ...active.requirements } : { ...DEFAULT_REQUIREMENTS };
   });
   const [isDragging, setIsDragging] = useState(false);
   const [status, setStatus] = useState("idle");
@@ -1023,17 +1042,61 @@ export function App() {
   }
 
   function applyParsedGuidelines(parsed) {
-    setGuidelines(parsed);
-    setRequirements((current) => ({
-      ...current,
-      minCharacters: parsed.minCharacters ? String(parsed.minCharacters) : current.minCharacters,
-      maxCharacters: parsed.maxCharacters ? String(parsed.maxCharacters) : current.maxCharacters,
-      paperSize: parsed.paperSize || current.paperSize,
-      preferredFontSize: parsed.preferredFontSize ? String(parsed.preferredFontSize) : current.preferredFontSize,
-      preferredStyle: parsed.preferredStyle !== "auto" ? parsed.preferredStyle : current.preferredStyle,
+    const nextRequirements = {
+      ...DEFAULT_REQUIREMENTS,
+      minCharacters: parsed.minCharacters ? String(parsed.minCharacters) : "",
+      maxCharacters: parsed.maxCharacters ? String(parsed.maxCharacters) : "",
+      paperSize: parsed.paperSize || "",
+      preferredFontSize: parsed.preferredFontSize ? String(parsed.preferredFontSize) : "",
+      preferredStyle: parsed.preferredStyle !== "auto" ? parsed.preferredStyle : "auto",
       preferredPunctuation:
-        parsed.preferredPunctuation !== "auto" ? parsed.preferredPunctuation : current.preferredPunctuation,
-    }));
+        parsed.preferredPunctuation !== "auto" ? parsed.preferredPunctuation : "auto",
+    };
+    setGuidelines(parsed);
+    setRequirements(nextRequirements);
+    if (rememberGuideline) {
+      setSavedGuidelines((current) => {
+        const next = upsertSavedGuideline(current, {
+          name: parsed.sourceName,
+          guidelines: parsed,
+          requirements: nextRequirements,
+        });
+        persistSavedGuidelinesState(next);
+        return next;
+      });
+    }
+  }
+
+  function selectSavedGuideline(entry) {
+    setGuidelineError("");
+    setGuidelines(entry.guidelines);
+    setRequirements({ ...DEFAULT_REQUIREMENTS, ...(entry.requirements ?? {}) });
+    setSavedGuidelines((current) => {
+      const next = { ...current, activeId: entry.id };
+      persistSavedGuidelinesState(next);
+      return next;
+    });
+  }
+
+  function deleteSavedGuideline(id) {
+    setSavedGuidelines((current) => {
+      const wasActive = current.activeId === id;
+      const next = removeSavedGuideline(current, id);
+      persistSavedGuidelinesState(next);
+      if (wasActive) {
+        setGuidelines(null);
+        setRequirements({ ...DEFAULT_REQUIREMENTS });
+      }
+      return next;
+    });
+  }
+
+  function deleteAllSavedGuidelines() {
+    const empty = clearAllSavedGuidelines();
+    setSavedGuidelines(empty);
+    setGuidelines(null);
+    setGuidelineText("");
+    setRequirements({ ...DEFAULT_REQUIREMENTS });
   }
 
   async function chooseGuidelineFile(nextFile) {
@@ -1067,13 +1130,11 @@ export function App() {
     setGuidelines(null);
     setGuidelineText("");
     setGuidelineError("");
-    setRequirements({
-      minCharacters: "",
-      maxCharacters: "",
-      paperSize: "",
-      preferredFontSize: "",
-      preferredStyle: "auto",
-      preferredPunctuation: "auto",
+    setRequirements({ ...DEFAULT_REQUIREMENTS });
+    setSavedGuidelines((current) => {
+      const next = { ...current, activeId: null };
+      persistSavedGuidelinesState(next);
+      return next;
     });
   }
 
@@ -1485,6 +1546,58 @@ export function App() {
                       条件を抽出
                     </button>
                   </div>
+
+                  {savedGuidelines.items.length > 0 && (
+                    <div className="saved-guidelines">
+                      <div className="saved-guidelines-header">
+                        <span>このブラウザに記憶した提出要領（クリックで切替）</span>
+                        <button
+                          type="button"
+                          className="saved-guidelines-clear"
+                          onClick={deleteAllSavedGuidelines}
+                        >
+                          記憶をすべて消去
+                        </button>
+                      </div>
+                      <div className="saved-guideline-list">
+                        {savedGuidelines.items.map((entry) => {
+                          const isActive = savedGuidelines.activeId === entry.id && guidelines;
+                          return (
+                            <div
+                              className={`saved-guideline-chip ${isActive ? "is-active" : ""}`}
+                              key={entry.id}
+                            >
+                              <button
+                                type="button"
+                                className="saved-guideline-select"
+                                onClick={() => selectSavedGuideline(entry)}
+                              >
+                                {isActive && <Check size={13} weight="bold" />}
+                                <span>{entry.name}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="saved-guideline-remove"
+                                aria-label={`${entry.name} の記憶を削除`}
+                                onClick={() => deleteSavedGuideline(entry.id)}
+                              >
+                                <X size={13} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <label className="remember-guideline-toggle">
+                    <input
+                      type="checkbox"
+                      checked={rememberGuideline}
+                      onChange={(event) => setRememberGuideline(event.target.checked)}
+                    />
+                    <span>読み込んだ提出要領の条件をこのブラウザに記憶する（論文本文は保存しません／共用PCでは外してください）</span>
+                  </label>
 
                   {guidelineError && (
                     <p className="guideline-error" role="alert">{guidelineError}</p>

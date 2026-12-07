@@ -9,6 +9,13 @@ import { findSensitiveText, maskSensitiveText, prepareAiPayload } from "./src/li
 import { buildReviewPrompt } from "./src/lib/reviewPrompt.js";
 import { parseGuidelinesText } from "./src/lib/guidelinesParser.js";
 import { getExportableFindings, resolveTargetParagraphId } from "./src/lib/docxCommentExporter.js";
+import {
+  clearAllSavedGuidelines,
+  loadSavedGuidelinesState,
+  persistSavedGuidelinesState,
+  removeSavedGuideline,
+  upsertSavedGuideline,
+} from "./src/lib/guidelineStorage.js";
 
 function makeDocument(texts, overrides = {}) {
   const paragraphs = texts.map((text, index) => ({
@@ -504,5 +511,28 @@ assert.equal(
   "p21",
   "locationから参考文献の段落IDを解決する",
 );
+
+// 9. 提出要領のブラウザ内保存・復元・削除
+const memoryStore = new Map();
+const mockStorage = {
+  getItem: (k) => memoryStore.get(k) ?? null,
+  setItem: (k, v) => memoryStore.set(k, v),
+  removeItem: (k) => memoryStore.delete(k),
+};
+let savedState = loadSavedGuidelinesState(mockStorage);
+assert.equal(savedState.items.length, 0);
+savedState = upsertSavedGuideline(savedState, {
+  name: "A大学卒論要領.pdf",
+  guidelines: parsedGuide,
+  requirements: { minCharacters: "12000" },
+});
+persistSavedGuidelinesState(savedState, mockStorage);
+const reloadedState = loadSavedGuidelinesState(mockStorage);
+assert.equal(reloadedState.items.length, 1, "保存した要領が復元される");
+assert.equal(reloadedState.activeId, reloadedState.items[0].id, "最後に使った要領がアクティブになる");
+const afterRemove = removeSavedGuideline(reloadedState, reloadedState.items[0].id);
+assert.equal(afterRemove.items.length, 0, "個別削除ができる");
+clearAllSavedGuidelines(mockStorage);
+assert.equal(loadSavedGuidelinesState(mockStorage).items.length, 0, "全消去ができる");
 
 console.log("Rule verification passed");
