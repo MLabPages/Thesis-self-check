@@ -1021,3 +1021,26 @@ footer {
 @media (max-width: 700px) {
   .guideline-paste-row { grid-template-columns: 1fr; }
 }
+
+.guideline-loader {
+  transition: background 140ms ease, outline-color 140ms ease;
+}
+.guideline-loader.is-dragging {
+  background: #edf3fb;
+  outline: 2px dashed var(--navy);
+  outline-offset: -4px;
+}
+.guideline-drop-hint {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px dashed var(--navy);
+  border-radius: 6px;
+  background: rgba(255,255,255,.88);
+  color: var(--navy);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+}

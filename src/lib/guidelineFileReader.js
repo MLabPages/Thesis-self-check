@@ -30,31 +30,63 @@ async function extractDocxPlainText(file) {
 
 async function extractPdfPlainText(file) {
   const pdfjs = await import("pdfjs-dist");
-  if (!pdfjs.GlobalWorkerOptions.workerSrc) {
-    pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-      "pdfjs-dist/build/pdf.worker.min.mjs",
-      import.meta.url,
-    ).toString();
+  if (!globalThis.pdfjsWorker) {
+    globalThis.pdfjsWorker = await import("pdfjs-dist/build/pdf.worker.mjs");
   }
   const data = new Uint8Array(await file.arrayBuffer());
-  const loadingTask = pdfjs.getDocument({ data });
-  const pdf = await loadingTask.promise;
+  const loadingTask = pdfjs.getDocument({
+    data,
+    isEvalSupported: false,
+    useSystemFonts: false,
+    disableFontFace: true,
+    verbosity: 0,
+  });
+  let pdf = null;
   try {
+    pdf = await loadingTask.promise;
     const pages = Math.min(pdf.numPages, MAX_PDF_PAGES);
     const chunks = [];
     for (let pageNum = 1; pageNum <= pages; pageNum += 1) {
       const page = await pdf.getPage(pageNum);
-      const content = await page.getTextContent();
-      const text = content.items
-        .map((item) => ("str" in item ? item.str : ""))
-        .join(" ")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (text) chunks.push(text);
+      try {
+        const content = await page.getTextContent();
+        let text = "";
+        let previousY = null;
+        for (const item of content.items) {
+          if (!("str" in item) || typeof item.str !== "string") continue;
+          const y = item.transform?.[5];
+          if (
+            previousY !== null &&
+            typeof y === "number" &&
+            Math.abs(y - previousY) > 3 &&
+            !text.endsWith("\n")
+          ) {
+            text += "\n";
+          }
+          text += `${item.str}${item.hasEOL ? "\n" : " "}`;
+          if (typeof y === "number") previousY = y;
+        }
+        const cleaned = text
+          .split("\n")
+          .map((line) => line.replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .join("\n");
+        if (cleaned) chunks.push(cleaned);
+      } finally {
+        if (typeof page.cleanup === "function") page.cleanup();
+      }
     }
     return chunks.join("\n");
   } finally {
-    await pdf.destroy();
+    try {
+      if (loadingTask && typeof loadingTask.destroy === "function") {
+        await loadingTask.destroy();
+      } else if (pdf && typeof pdf.destroy === "function") {
+        await pdf.destroy();
+      }
+    } catch {
+      /* 破棄時のエラーは無視する */
+    }
   }
 }
 

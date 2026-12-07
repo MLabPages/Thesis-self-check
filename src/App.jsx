@@ -727,6 +727,7 @@ export function App() {
   const [guidelineText, setGuidelineText] = useState("");
   const [guidelineError, setGuidelineError] = useState("");
   const [guidelineLoading, setGuidelineLoading] = useState(false);
+  const [isGuidelineDragging, setIsGuidelineDragging] = useState(false);
   const [guidelines, setGuidelines] = useState(null);
   const [requirements, setRequirements] = useState({
     minCharacters: "",
@@ -1198,11 +1199,29 @@ export function App() {
             </button>
             {showRequirements && (
               <div className="requirements-body">
-                <div className="guideline-loader">
+                <div
+                  className={`guideline-loader ${isGuidelineDragging ? "is-dragging" : ""}`}
+                  onDragEnter={(event) => {
+                    event.preventDefault();
+                    setIsGuidelineDragging(true);
+                  }}
+                  onDragOver={(event) => event.preventDefault()}
+                  onDragLeave={(event) => {
+                    event.preventDefault();
+                    if (!event.currentTarget.contains(event.relatedTarget)) {
+                      setIsGuidelineDragging(false);
+                    }
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    setIsGuidelineDragging(false);
+                    chooseGuidelineFile(event.dataTransfer.files?.[0]);
+                  }}
+                >
                   <div className="guideline-loader-header">
                     <div>
                       <strong>提出要領を読み込む（ブラウザ内解析・外部非送信）</strong>
-                      <p>大学の卒論要領（.pdf / .docx / .txt）を選ぶか、本文を貼り付けると文字数・用紙・余白・フォント・必須項目を自動抽出して照合します。</p>
+                      <p>大学の卒論要領（.pdf / .docx / .txt）をここにドラッグ＆ドロップ、またはファイル選択・テキスト貼り付けで自動抽出して照合します。</p>
                     </div>
                     <div className="guideline-loader-actions">
                       <input
@@ -1232,6 +1251,12 @@ export function App() {
                       )}
                     </div>
                   </div>
+                  {isGuidelineDragging && (
+                    <div className="guideline-drop-hint">
+                      <UploadSimple size={18} />
+                      ここに提出要領ファイル（.pdf / .docx / .txt）をドロップ
+                    </div>
+                  )}
 
                   <div className="guideline-paste-row">
                     <textarea
