@@ -60,35 +60,123 @@ function collectParagraphNodes(node, out) {
   }
 }
 
-function buildCommentLines(finding) {
-  const severity = SEVERITY_LABELS[finding.severity] ?? "確認";
-  const lines = [`[${severity} / ${finding.category}] ${finding.title}`];
-  if (finding.suggestion) lines.push(`対応案：${finding.suggestion}`);
-  if (finding.reason) lines.push(`理由：${finding.reason}`);
-  return lines;
+// ranges をもとに、前後文脈付きのリッチテキスト（赤太字セグメント）を作成する
+export function buildSnippetSegments(original, ranges) {
+  if (!original || !Array.isArray(ranges) || ranges.length === 0) return null;
+  const text = String(original);
+  const validRanges = ranges
+    .filter(([s, e]) => Number.isInteger(s) && Number.isInteger(e) && s >= 0 && e > s && e <= text.length)
+    .sort((a, b) => a[0] - b[0])
+    .slice(0, 4);
+  if (validRanges.length === 0) return null;
+
+  const segments = [{ text: "該当箇所：", highlight: false }];
+  validRanges.forEach(([start, end], index) => {
+    if (index > 0) segments.push({ text: " ／ ", highlight: false });
+    const ctxStart = Math.max(0, start - 12);
+    const ctxEnd = Math.min(text.length, end + 12);
+    const prefix = (ctxStart > 0 ? "…" : "") + text.slice(ctxStart, start);
+    const hit = text.slice(start, end);
+    const suffix = text.slice(end, ctxEnd) + (ctxEnd < text.length ? "…" : "");
+    if (prefix) segments.push({ text: prefix, highlight: false });
+    segments.push({ text: hit, highlight: true });
+    if (suffix) segments.push({ text: suffix, highlight: false });
+  });
+  return segments;
 }
 
-function appendCommentElement(commentsXml, id, lines, dateIso) {
+function buildCommentParagraphs(finding) {
+  const severity = SEVERITY_LABELS[finding.severity] ?? "確認";
+  const paragraphs = [
+    [{ text: `[${severity} / ${finding.category}] ${finding.title}`, highlight: false }],
+  ];
+  const snippetSegments = buildSnippetSegments(finding.original, finding.ranges);
+  if (snippetSegments) {
+    paragraphs.push(snippetSegments);
+  }
+  if (finding.suggestion) {
+    paragraphs.push([{ text: `対応案：${finding.suggestion}`, highlight: false }]);
+  }
+  if (finding.reason) {
+    paragraphs.push([{ text: `理由：${finding.reason}`, highlight: false }]);
+  }
+  return paragraphs;
+}
+
+function appendCommentElement(commentsXml, id, richParagraphs, dateIso) {
   const comment = commentsXml.createElementNS(WORD_NS, "w:comment");
   comment.setAttributeNS(WORD_NS, "w:id", String(id));
   comment.setAttributeNS(WORD_NS, "w:author", "論文セルフチェック");
   comment.setAttributeNS(WORD_NS, "w:initials", "SC");
   comment.setAttributeNS(WORD_NS, "w:date", dateIso);
 
-  for (const line of lines) {
+  for (const segments of richParagraphs) {
     const p = commentsXml.createElementNS(WORD_NS, "w:p");
-    const r = commentsXml.createElementNS(WORD_NS, "w:r");
-    const t = commentsXml.createElementNS(WORD_NS, "w:t");
-    t.setAttributeNS(XML_NS, "xml:space", "preserve");
-    t.textContent = line;
-    r.appendChild(t);
-    p.appendChild(r);
+    for (const seg of segments) {
+      const r = commentsXml.createElementNS(WORD_NS, "w:r");
+      if (seg.highlight) {
+        const rPr = commentsXml.createElementNS(WORD_NS, "w:rPr");
+        const b = commentsXml.createElementNS(WORD_NS, "w:b");
+        const color = commentsXml.createElementNS(WORD_NS, "w:color");
+        color.setAttributeNS(WORD_NS, "w:val", "C00000");
+        rPr.appendChild(b);
+        rPr.appendChild(color);
+        r.appendChild(rPr);
+      }
+      const t = commentsXml.createElementNS(WORD_NS, "w:t");
+      t.setAttributeNS(XML_NS, "xml:space", "preserve");
+      t.textContent = seg.text;
+      r.appendChild(t);
+      p.appendChild(r);
+    }
     comment.appendChild(p);
   }
   commentsXml.documentElement.appendChild(comment);
 }
 
-function attachCommentToParagraph(docXml, paragraphNode, commentId) {
+function runPlainText(runNode) {
+  let text = "";
+  for (const child of runNode.getElementsByTagNameNS(WORD_NS, "*")) {
+    if (child.localName === "t") text += child.textContent ?? "";
+    if (child.localName === "tab") text += "\t";
+    if (child.localName === "br" || child.localName === "cr") text += "\n";
+  }
+  return text;
+}
+
+// 段落内の ranges に対応する開始ラン・終了ランを特定する（見つからない場合は null）
+function findTargetRunSpan(paragraphNode, ranges) {
+  if (!Array.isArray(ranges) || ranges.length === 0) return null;
+  const [targetStart, targetEnd] = ranges[0];
+  if (!Number.isInteger(targetStart) || !Number.isInteger(targetEnd) || targetEnd <= targetStart) {
+    return null;
+  }
+
+  const directRuns = [...paragraphNode.children].filter((child) => child.localName === "r");
+  if (directRuns.length === 0) return null;
+
+  const rawFull = directRuns.map(runPlainText).join("");
+  const leadingTrim = rawFull.length - rawFull.trimStart().length;
+  const adjustedStart = targetStart + leadingTrim;
+  const adjustedEnd = targetEnd + leadingTrim;
+
+  let cursor = 0;
+  let startRun = null;
+  let endRun = null;
+  for (const run of directRuns) {
+    const len = runPlainText(run).length;
+    const runStart = cursor;
+    const runEnd = cursor + len;
+    if (len > 0 && runEnd > adjustedStart && runStart < adjustedEnd) {
+      if (!startRun) startRun = run;
+      endRun = run;
+    }
+    cursor = runEnd;
+  }
+  return startRun && endRun ? { startRun, endRun } : null;
+}
+
+function attachCommentToParagraph(docXml, paragraphNode, commentId, ranges = null) {
   const start = docXml.createElementNS(WORD_NS, "w:commentRangeStart");
   start.setAttributeNS(WORD_NS, "w:id", String(commentId));
 
@@ -105,7 +193,15 @@ function attachCommentToParagraph(docXml, paragraphNode, commentId) {
   run.appendChild(rPr);
   run.appendChild(ref);
 
-  // w:pPr の直後に commentRangeStart を置く
+  const span = findTargetRunSpan(paragraphNode, ranges);
+  if (span) {
+    paragraphNode.insertBefore(start, span.startRun);
+    paragraphNode.insertBefore(end, span.endRun.nextSibling);
+    paragraphNode.insertBefore(run, end.nextSibling);
+    return;
+  }
+
+  // フォールバック：段落全体をコメント範囲にする
   const firstChild = paragraphNode.firstElementChild;
   if (firstChild && firstChild.localName === "pPr") {
     paragraphNode.insertBefore(start, firstChild.nextSibling);
@@ -199,8 +295,8 @@ export async function exportCommentedDocx(file, documentData, findings, resolved
     }
     const commentId = nextCommentId;
     nextCommentId += 1;
-    appendCommentElement(commentsXml, commentId, buildCommentLines(finding), dateIso);
-    attachCommentToParagraph(docXml, targetNode, commentId);
+    appendCommentElement(commentsXml, commentId, buildCommentParagraphs(finding), dateIso);
+    attachCommentToParagraph(docXml, targetNode, commentId, finding.ranges);
     attachedCount += 1;
   }
 
@@ -208,14 +304,14 @@ export async function exportCommentedDocx(file, documentData, findings, resolved
   if (documentWideFindings.length > 0) {
     const commentId = nextCommentId;
     nextCommentId += 1;
-    const summaryLines = [
-      `【文書全体・提出要領の確認事項（${documentWideFindings.length}件）】`,
+    const summaryParagraphs = [
+      [{ text: `【文書全体・提出要領の確認事項（${documentWideFindings.length}件）】`, highlight: false }],
       ...documentWideFindings.map((finding, idx) => {
         const severity = SEVERITY_LABELS[finding.severity] ?? "確認";
-        return `${idx + 1}. [${severity}] ${finding.title}：${finding.suggestion}`;
+        return [{ text: `${idx + 1}. [${severity}] ${finding.title}：${finding.suggestion}`, highlight: false }];
       }),
     ];
-    appendCommentElement(commentsXml, commentId, summaryLines, dateIso);
+    appendCommentElement(commentsXml, commentId, summaryParagraphs, dateIso);
     attachCommentToParagraph(docXml, firstNonEmptyParagraph, commentId);
     attachedCount += 1;
   }

@@ -8,7 +8,7 @@ import { runLocalChecks } from "./src/lib/localChecks.js";
 import { findSensitiveText, maskSensitiveText, prepareAiPayload } from "./src/lib/privacy.js";
 import { buildReviewPrompt } from "./src/lib/reviewPrompt.js";
 import { parseGuidelinesText } from "./src/lib/guidelinesParser.js";
-import { getExportableFindings, resolveTargetParagraphId } from "./src/lib/docxCommentExporter.js";
+import { buildSnippetSegments, getExportableFindings, resolveTargetParagraphId } from "./src/lib/docxCommentExporter.js";
 import {
   clearAllSavedGuidelines,
   loadSavedGuidelinesState,
@@ -511,6 +511,8 @@ assert.equal(
   "p21",
   "locationから参考文献の段落IDを解決する",
 );
+const snippetSegs = buildSnippetSegments("ブランド経験を３つに分け、4つ目を説明した。", [[7, 8]]);
+assert.equal(snippetSegs?.some((s) => s.highlight && s.text === "３"), true, "Wordコメント用の赤字ハイライト抜粋を生成する");
 
 // 9. 提出要領のブラウザ内保存・復元・削除
 const memoryStore = new Map();
