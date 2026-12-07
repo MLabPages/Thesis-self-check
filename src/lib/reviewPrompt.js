@@ -3,12 +3,16 @@ import { analyzeSections } from "./structureAnalysis.js";
 
 const MAX_BODY_CHARS = 18_000;
 
-export function buildReviewPrompt(document, findings = []) {
+export function buildReviewPrompt(document, findings = [], guidelines = null) {
   const sectionSummaries = analyzeSections(document);
   const totalChars = document.stats?.characters ?? 0;
 
   const structureLines = sectionSummaries.map(
     (s) => `- ${maskSensitiveText(s.heading)}（${s.characters.toLocaleString()}文字 / ${Math.round(s.ratio * 100)}%）`,
+  );
+
+  const guidelineLines = (guidelines?.extractedNotes ?? []).map(
+    (note) => `- ${note.label}：${note.value}`,
   );
 
   const topFindings = findings
@@ -44,6 +48,7 @@ export function buildReviewPrompt(document, findings = []) {
     "4. 考察の深さ（先行研究との対比、解釈の妥当性、研究の限界と今後の課題）",
     "",
     `【文書概要】本文約 ${totalChars.toLocaleString()}文字 / 見出し ${document.stats?.headings ?? 0}件 / 参考文献 ${document.stats?.references ?? 0}件`,
+    guidelineLines.length > 0 ? ["【読み込んだ提出要領の条件】", ...guidelineLines].join("\n") : "",
     structureLines.length > 0 ? ["【章構成と分量】", ...structureLines].join("\n") : "",
     topFindings.length > 0 ? ["【自動チェックの主な指摘】", ...topFindings].join("\n") : "",
     "",

@@ -32,6 +32,8 @@ import { requestAiReview } from "./lib/aiClient";
 import { verifyBibliography } from "./lib/bibliographyClient";
 import { analyzeSections } from "./lib/structureAnalysis";
 import { buildReviewPrompt } from "./lib/reviewPrompt";
+import { readGuidelineFile } from "./lib/guidelineFileReader";
+import { parseGuidelinesText } from "./lib/guidelinesParser";
 
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
@@ -429,7 +431,7 @@ function FindingCard({ finding, isResolved, onToggleResolved }) {
   );
 }
 
-function ResultsScreen({ documentData, findings, checkedIds, bibliography, stageText, onStop, onBack }) {
+function ResultsScreen({ documentData, findings, checkedIds, guidelines, bibliography, stageText, onStop, onBack }) {
   const [filter, setFilter] = useState("すべて");
   const [sectionFilter, setSectionFilter] = useState(null);
   const [onlyImportant, setOnlyImportant] = useState(false);
@@ -493,7 +495,7 @@ function ResultsScreen({ documentData, findings, checkedIds, bibliography, stage
               className="print-button"
               label="詳細レビュー用テキストをコピー"
               title="個人情報候補をマスクした章構成・抜粋と4観点の確認プロンプトをコピーします（手元のレビューや相談メモに活用できます）"
-              getText={() => buildReviewPrompt(documentData, findings)}
+              getText={() => buildReviewPrompt(documentData, findings, guidelines)}
             />
             <button
               className="print-button"
@@ -562,6 +564,16 @@ function ResultsScreen({ documentData, findings, checkedIds, bibliography, stage
         <section className="checked-scope">
           <strong>今回実行した分類：</strong>
           {CHECKS.filter((item) => checkedIds.includes(item.id)).map((item) => item.label).join("・")}
+          {guidelines && (
+            <>
+              <br />
+              <strong>照合した提出要領：</strong>
+              {guidelines.sourceName || "入力した提出要領"}
+              {guidelines.extractedNotes?.length > 0
+                ? `（${guidelines.extractedNotes.map((n) => `${n.label}: ${n.value}`).join("／")}）`
+                : ""}
+            </>
+          )}
           <p>自動チェックは修正・確認の候補を提示します。指摘がないことは、提出要件の充足や研究内容の正しさを保証するものではありません。</p>
         </section>
 
@@ -704,6 +716,7 @@ function ResultsScreen({ documentData, findings, checkedIds, bibliography, stage
 
 export function App() {
   const inputRef = useRef(null);
+  const guidelineInputRef = useRef(null);
   const reviewControllerRef = useRef(null);
   const [checkedIds, setCheckedIds] = useState([]);
   const [bibliography, setBibliography] = useState({ status: "idle", done: 0, total: 0 });
@@ -711,8 +724,15 @@ export function App() {
   const [selected, setSelected] = useState(() => CHECKS.map((item) => item.id));
   const [expanded, setExpanded] = useState([]);
   const [showRequirements, setShowRequirements] = useState(false);
+  const [guidelineText, setGuidelineText] = useState("");
+  const [guidelineError, setGuidelineError] = useState("");
+  const [guidelineLoading, setGuidelineLoading] = useState(false);
+  const [guidelines, setGuidelines] = useState(null);
   const [requirements, setRequirements] = useState({
     minCharacters: "",
+    maxCharacters: "",
+    paperSize: "",
+    preferredFontSize: "",
     preferredStyle: "auto",
     preferredPunctuation: "auto",
   });
@@ -790,6 +810,61 @@ export function App() {
     );
   }
 
+  function applyParsedGuidelines(parsed) {
+    setGuidelines(parsed);
+    setRequirements((current) => ({
+      ...current,
+      minCharacters: parsed.minCharacters ? String(parsed.minCharacters) : current.minCharacters,
+      maxCharacters: parsed.maxCharacters ? String(parsed.maxCharacters) : current.maxCharacters,
+      paperSize: parsed.paperSize || current.paperSize,
+      preferredFontSize: parsed.preferredFontSize ? String(parsed.preferredFontSize) : current.preferredFontSize,
+      preferredStyle: parsed.preferredStyle !== "auto" ? parsed.preferredStyle : current.preferredStyle,
+      preferredPunctuation:
+        parsed.preferredPunctuation !== "auto" ? parsed.preferredPunctuation : current.preferredPunctuation,
+    }));
+  }
+
+  async function chooseGuidelineFile(nextFile) {
+    if (!nextFile) return;
+    setGuidelineError("");
+    setGuidelineLoading(true);
+    try {
+      const text = await readGuidelineFile(nextFile);
+      setGuidelineText(text);
+      const parsed = parseGuidelinesText(text, nextFile.name);
+      applyParsedGuidelines(parsed);
+    } catch (readError) {
+      setGuidelineError(readError.message || "提出要領ファイルを読み取れませんでした。");
+    } finally {
+      setGuidelineLoading(false);
+      if (guidelineInputRef.current) guidelineInputRef.current.value = "";
+    }
+  }
+
+  function parsePastedGuidelines() {
+    setGuidelineError("");
+    if (!guidelineText.trim()) {
+      setGuidelineError("提出要領のテキストを貼り付けてください。");
+      return;
+    }
+    const parsed = parseGuidelinesText(guidelineText, "貼り付けた提出要領");
+    applyParsedGuidelines(parsed);
+  }
+
+  function clearGuidelines() {
+    setGuidelines(null);
+    setGuidelineText("");
+    setGuidelineError("");
+    setRequirements({
+      minCharacters: "",
+      maxCharacters: "",
+      paperSize: "",
+      preferredFontSize: "",
+      preferredStyle: "auto",
+      preferredPunctuation: "auto",
+    });
+  }
+
   async function startCheck() {
     if (!file) {
       setError("チェックするWordファイルを選択してください。");
@@ -812,10 +887,26 @@ export function App() {
     const isCurrent = () => reviewControllerRef.current === controller && !controller.signal.aborted;
     const runIds = [...selected];
     setCheckedIds(runIds);
+    const effectiveGuidelines =
+      guidelines ||
+      requirements.maxCharacters ||
+      requirements.paperSize ||
+      requirements.preferredFontSize
+        ? {
+            ...(guidelines ?? { sourceName: "手動指定の提出要件", requiredItems: {}, extractedNotes: [] }),
+            minCharacters: requirements.minCharacters ? Number(requirements.minCharacters) : null,
+            maxCharacters: requirements.maxCharacters ? Number(requirements.maxCharacters) : null,
+            paperSize: requirements.paperSize || null,
+            preferredFontSize: requirements.preferredFontSize ? Number(requirements.preferredFontSize) : null,
+            preferredStyle: requirements.preferredStyle,
+            preferredPunctuation: requirements.preferredPunctuation,
+          }
+        : null;
     const checkOptions = {
       minCharacters: requirements.minCharacters ? Number(requirements.minCharacters) : null,
       preferredStyle: requirements.preferredStyle,
       preferredPunctuation: requirements.preferredPunctuation,
+      guidelines: effectiveGuidelines,
     };
     setFindings(runLocalChecks(documentData, runIds, checkOptions));
     const shouldVerify = runIds.includes("citations") && documentData.references.length > 0;
@@ -876,6 +967,7 @@ export function App() {
         documentData={documentData}
         findings={findings}
         checkedIds={checkedIds}
+        guidelines={guidelines}
         bibliography={bibliography}
         stageText={stageText}
         onStop={stopReview}
@@ -1097,50 +1189,173 @@ export function App() {
             >
               {showRequirements ? <CaretDown size={17} /> : <CaretRight size={17} />}
               <GearSix size={18} />
-              <strong>提出要件を指定（任意）</strong>
-              <span>文字数・文体・句読点の指定がある場合</span>
+              <strong>大学の提出要領を読み込む・要件を指定（任意）</strong>
+              <span>
+                {guidelines
+                  ? `読込済み：${guidelines.sourceName || "提出要領"}（${guidelines.extractedNotes.length}条件）`
+                  : "PDF / Word / テキストから自動照合"}
+              </span>
             </button>
             {showRequirements && (
-              <div className="requirements-grid">
-                <label>
-                  <span>最低文字数（目安）</span>
-                  <input
-                    type="number"
-                    min="0"
-                    step="1000"
-                    placeholder="例：20000"
-                    value={requirements.minCharacters}
-                    onChange={(event) =>
-                      setRequirements((current) => ({ ...current, minCharacters: event.target.value }))
-                    }
-                  />
-                </label>
-                <label>
-                  <span>文体の指定</span>
-                  <select
-                    value={requirements.preferredStyle}
-                    onChange={(event) =>
-                      setRequirements((current) => ({ ...current, preferredStyle: event.target.value }))
-                    }
-                  >
-                    <option value="auto">指定なし（混在のみ検出）</option>
-                    <option value="plain">である調に統一</option>
-                    <option value="polite">です・ます調に統一</option>
-                  </select>
-                </label>
-                <label>
-                  <span>句読点の指定</span>
-                  <select
-                    value={requirements.preferredPunctuation}
-                    onChange={(event) =>
-                      setRequirements((current) => ({ ...current, preferredPunctuation: event.target.value }))
-                    }
-                  >
-                    <option value="auto">指定なし（混在のみ検出）</option>
-                    <option value="ten-maru">「、」「。」に統一</option>
-                    <option value="comma-period">「，」「．」に統一</option>
-                  </select>
-                </label>
+              <div className="requirements-body">
+                <div className="guideline-loader">
+                  <div className="guideline-loader-header">
+                    <div>
+                      <strong>提出要領を読み込む（ブラウザ内解析・外部非送信）</strong>
+                      <p>大学の卒論要領（.pdf / .docx / .txt）を選ぶか、本文を貼り付けると文字数・用紙・余白・フォント・必須項目を自動抽出して照合します。</p>
+                    </div>
+                    <div className="guideline-loader-actions">
+                      <input
+                        ref={guidelineInputRef}
+                        className="visually-hidden"
+                        type="file"
+                        accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
+                        onChange={(event) => chooseGuidelineFile(event.target.files?.[0])}
+                      />
+                      <button
+                        type="button"
+                        className="guideline-file-button"
+                        disabled={guidelineLoading}
+                        onClick={() => guidelineInputRef.current?.click()}
+                      >
+                        <UploadSimple size={15} />
+                        {guidelineLoading ? "読み取り中…" : "要領ファイルを選択"}
+                      </button>
+                      {(guidelines || guidelineText) && (
+                        <button
+                          type="button"
+                          className="guideline-clear-button"
+                          onClick={clearGuidelines}
+                        >
+                          クリア
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="guideline-paste-row">
+                    <textarea
+                      rows={3}
+                      placeholder="または提出要領のテキストをここに貼り付け（例：A4判、余白上下左右30mm、MS明朝10.5pt、20,000字以上、である調、要旨・目次・ページ番号必須 など）"
+                      value={guidelineText}
+                      onChange={(event) => setGuidelineText(event.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="guideline-parse-button"
+                      onClick={parsePastedGuidelines}
+                    >
+                      条件を抽出
+                    </button>
+                  </div>
+
+                  {guidelineError && (
+                    <p className="guideline-error" role="alert">{guidelineError}</p>
+                  )}
+
+                  {guidelines && (
+                    <div className="guideline-summary">
+                      <strong>
+                        <Check size={14} weight="bold" />
+                        {guidelines.sourceName || "提出要領"} から
+                        {guidelines.extractedNotes.length > 0
+                          ? ` ${guidelines.extractedNotes.length}件の条件を抽出しました`
+                          : "自動抽出できる定型条件は見つかりませんでした（下の項目を手動設定できます）"}
+                      </strong>
+                      {guidelines.extractedNotes.length > 0 && (
+                        <div className="guideline-chips">
+                          {guidelines.extractedNotes.map((note) => (
+                            <span key={note.key} title={note.snippet || undefined}>
+                              <b>{note.label}：</b>{note.value}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="requirements-grid">
+                  <label>
+                    <span>最低文字数（目安）</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1000"
+                      placeholder="例：20000"
+                      value={requirements.minCharacters}
+                      onChange={(event) =>
+                        setRequirements((current) => ({ ...current, minCharacters: event.target.value }))
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>上限文字数（任意）</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1000"
+                      placeholder="例：30000"
+                      value={requirements.maxCharacters}
+                      onChange={(event) =>
+                        setRequirements((current) => ({ ...current, maxCharacters: event.target.value }))
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>用紙サイズ</span>
+                    <select
+                      value={requirements.paperSize}
+                      onChange={(event) =>
+                        setRequirements((current) => ({ ...current, paperSize: event.target.value }))
+                      }
+                    >
+                      <option value="">指定なし</option>
+                      <option value="A4">A4</option>
+                      <option value="B5">B5</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>本文文字サイズ（pt）</span>
+                    <input
+                      type="number"
+                      min="8"
+                      max="16"
+                      step="0.5"
+                      placeholder="例：10.5"
+                      value={requirements.preferredFontSize}
+                      onChange={(event) =>
+                        setRequirements((current) => ({ ...current, preferredFontSize: event.target.value }))
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>文体の指定</span>
+                    <select
+                      value={requirements.preferredStyle}
+                      onChange={(event) =>
+                        setRequirements((current) => ({ ...current, preferredStyle: event.target.value }))
+                      }
+                    >
+                      <option value="auto">指定なし（混在のみ検出）</option>
+                      <option value="plain">である調に統一</option>
+                      <option value="polite">です・ます調に統一</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>句読点の指定</span>
+                    <select
+                      value={requirements.preferredPunctuation}
+                      onChange={(event) =>
+                        setRequirements((current) => ({ ...current, preferredPunctuation: event.target.value }))
+                      }
+                    >
+                      <option value="auto">指定なし（混在のみ検出）</option>
+                      <option value="ten-maru">「、」「。」に統一</option>
+                      <option value="comma-period">「，」「．」に統一</option>
+                    </select>
+                  </label>
+                </div>
               </div>
             )}
           </section>

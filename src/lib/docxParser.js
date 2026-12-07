@@ -55,6 +55,47 @@ function buildStyleMap(stylesXml) {
   return styles;
 }
 
+function extractDefaultBodyStyle(stylesXml) {
+  if (!stylesXml) return { defaultFont: null, defaultFontSize: null };
+  const xml = parseXml(stylesXml);
+  let defaultFont = null;
+  let defaultFontSize = null;
+
+  const readRPr = (rPr) => {
+    if (!rPr) return;
+    const rFonts = first(rPr, "rFonts");
+    if (rFonts) {
+      const font =
+        attr(rFonts, "eastAsia") ||
+        attr(rFonts, "ascii") ||
+        attr(rFonts, "hAnsi");
+      if (font) defaultFont = font.trim();
+    }
+    const sz = first(rPr, "sz");
+    const szVal = attr(sz, "val");
+    if (szVal) {
+      const pt = Number(szVal) / 2;
+      if (Number.isFinite(pt) && pt > 0) defaultFontSize = pt;
+    }
+  };
+
+  const docDefaults = first(xml, "docDefaults");
+  if (docDefaults) {
+    readRPr(first(first(docDefaults, "rPrDefault"), "rPr"));
+  }
+
+  for (const style of descendants(xml, "style")) {
+    if (attr(style, "type") !== "paragraph") continue;
+    const styleId = attr(style, "styleId");
+    const isDefault = attr(style, "default") === "1";
+    if (isDefault || /^normal$/i.test(styleId)) {
+      readRPr(first(style, "rPr"));
+    }
+  }
+
+  return { defaultFont, defaultFontSize };
+}
+
 export function isDocumentTitleStyle(styleId, styleName) {
   return [styleId, styleName].some((value) =>
     /^(title|タイトル)$/i.test(String(value).trim()),
@@ -367,6 +408,7 @@ export async function parseDocx(file) {
   ]);
 
   const styleMap = buildStyleMap(stylesXml);
+  const { defaultFont, defaultFontSize } = extractDefaultBodyStyle(stylesXml);
   const xml = parseXml(documentXml);
   const body = first(xml, "body");
   if (!body) throw new Error("Word文書の本文を読み取れませんでした。");
@@ -400,6 +442,8 @@ export async function parseDocx(file) {
       hasToc,
       hasPageNumbers,
       pageSetup,
+      defaultFont,
+      defaultFontSize,
       fontCounts,
       fontSizeCounts,
     },

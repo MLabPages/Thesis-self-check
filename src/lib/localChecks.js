@@ -1,4 +1,5 @@
 import { crossCheckCitations } from "./citationMatch.js";
+import { checkGuidelineCompliance } from "./guidelineCheck.js";
 import { findSensitiveText } from "./privacy.js";
 import { referenceDate } from "./referenceDate.js";
 import {
@@ -736,8 +737,8 @@ function checkFormat(document, sectionMap, options = {}) {
     );
   }
 
-  // 任意の提出要件（最低文字数）
-  const minChars = Number(options.minCharacters);
+  // 任意の提出要件（最低文字数：提出要領側で照合済みの場合は重複を避ける）
+  const minChars = options.guidelines?.minCharacters ? null : Number(options.minCharacters);
   if (Number.isFinite(minChars) && minChars > 0 && (document.stats?.characters ?? 0) < minChars) {
     const diff = minChars - (document.stats?.characters ?? 0);
     findings.push(
@@ -1539,5 +1540,9 @@ export function runLocalChecks(document, selectedChecks, options = {}) {
     citations: checkCitations,
     ethics: checkEthics,
   };
-  return selectedChecks.flatMap((id) => checks[id]?.(document, sectionMap, options) ?? []);
+  const baseFindings = selectedChecks.flatMap((id) => checks[id]?.(document, sectionMap, options) ?? []);
+  const guidelineFindings = options.guidelines
+    ? checkGuidelineCompliance(document, options.guidelines)
+    : [];
+  return [...guidelineFindings, ...baseFindings];
 }

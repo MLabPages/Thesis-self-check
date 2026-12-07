@@ -7,6 +7,7 @@ import { isDocumentTitleStyle, isReferenceEndParagraph } from "./src/lib/docxPar
 import { runLocalChecks } from "./src/lib/localChecks.js";
 import { findSensitiveText, maskSensitiveText, prepareAiPayload } from "./src/lib/privacy.js";
 import { buildReviewPrompt } from "./src/lib/reviewPrompt.js";
+import { parseGuidelinesText } from "./src/lib/guidelinesParser.js";
 
 function makeDocument(texts, overrides = {}) {
   const paragraphs = texts.map((text, index) => ({
@@ -434,5 +435,55 @@ const generatedPrompt = buildReviewPrompt(promptDoc, []);
 assert.equal(generatedPrompt.includes("test@example.com"), false, "レビュー用プロンプトでメールアドレスをマスクする");
 assert.equal(generatedPrompt.includes("[メールアドレス]"), true, "マスク記号が入る");
 assert.equal(generatedPrompt.includes("確認してほしい4観点"), true, "4観点ルーブリックを含む");
+
+// 7. 大学の提出要領パースと照合チェック
+const sampleGuidelineText = `
+卒業論文作成・提出要領
+1. 用紙サイズ：A4判、余白は上35mm、下30mm、左右25mmとする。
+2. 文字数：12,000〜20,000字程度とする。
+3. フォント：本文はMS明朝、10.5ptとする。
+4. 文体・表記：である調（常体）で統一し、句読点は「、」「。」を用いる。
+5. 構成：表紙、要旨、目次、本文、参考文献を含め、ページ番号を付すこと。
+6. 引用形式：APA第7版に準拠する。
+`;
+const parsedGuide = parseGuidelinesText(sampleGuidelineText, "卒論提出要領.pdf");
+assert.equal(parsedGuide.minCharacters, 12000, "要領から最低文字数を抽出する");
+assert.equal(parsedGuide.maxCharacters, 20000, "要領から上限文字数を抽出する");
+assert.equal(parsedGuide.paperSize, "A4", "要領から用紙サイズを抽出する");
+assert.deepEqual(parsedGuide.marginsMm, { top: 35, bottom: 30, left: 25, right: 25 }, "要領から余白mmを抽出する");
+assert.equal(parsedGuide.preferredFont, "mincho", "要領から明朝体指定を抽出する");
+assert.equal(parsedGuide.preferredFontSize, 10.5, "要領から文字サイズを抽出する");
+assert.equal(parsedGuide.preferredStyle, "plain", "要領からである調指定を抽出する");
+assert.equal(parsedGuide.preferredPunctuation, "ten-maru", "要領から句読点指定を抽出する");
+assert.equal(parsedGuide.citationStyle, "APA第7版", "要領から引用形式を抽出する");
+assert.equal(parsedGuide.requiredItems.pageNumbers, true, "要領からページ番号必須を抽出する");
+assert.equal(parsedGuide.requiredItems.abstract, true, "要領から要旨必須を抽出する");
+
+// 400字詰め原稿用紙換算の確認
+const genkouGuide = parseGuidelinesText("分量は400字詰原稿用紙30枚以上とする。");
+assert.equal(genkouGuide.minCharacters, 12000, "400字詰原稿用紙30枚を12000字へ換算する");
+
+// 要領と論文の照合テスト（不一致と適合の両方を検証）
+const thesisForGuide = makeDocument(["第1章 はじめに", "本研究の目的を述べる。"], {
+  metadata: {
+    hasPageNumbers: false,
+    hasToc: false,
+    pageSetup: { widthMm: 182, heightMm: 257, marginsMm: { top: 20, bottom: 30, left: 25, right: 25 } },
+    defaultFont: "游ゴシック",
+    defaultFontSize: 12,
+    fontCounts: {},
+    fontSizeCounts: {},
+  },
+});
+const guideFindings = runLocalChecks(thesisForGuide, ["format"], { guidelines: parsedGuide });
+assert.equal(guideFindings.some((f) => f.groupKey === "guideline::min-characters"), true, "要領の文字数不足を検出する");
+assert.equal(guideFindings.some((f) => f.groupKey === "guideline::paper-size"), true, "要領の用紙サイズ不一致を検出する");
+assert.equal(guideFindings.some((f) => f.groupKey === "guideline::margins"), true, "要領の余白不一致を検出する");
+assert.equal(guideFindings.some((f) => f.groupKey === "guideline::font"), true, "要領のフォント不一致を検出する");
+assert.equal(guideFindings.some((f) => f.groupKey === "guideline::font-size"), true, "要領の文字サイズ不一致を検出する");
+assert.equal(guideFindings.some((f) => f.groupKey === "guideline::page-numbers"), true, "要領のページ番号漏れを検出する");
+assert.equal(guideFindings.some((f) => f.groupKey === "guideline::abstract"), true, "要領の要旨漏れを検出する");
+assert.equal(guideFindings.some((f) => f.groupKey === "guideline::manual-items"), true, "要領の手動確認項目を提示する");
+assert.equal(guideFindings.some((f) => f.groupKey === "format::min-characters"), false, "要領照合と重複する文字数指摘を出さない");
 
 console.log("Rule verification passed");
